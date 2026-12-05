@@ -36,12 +36,14 @@ jobs:
       - name: Build
         run: swift build --build-tests
 
-      # A hang fails after 10 minutes with the test process's thread stacks, in the log and the
-      # test-stacks artifact, instead of running out the job's 45. Same script as ArkavoKit's.
+      # Serial: on this 3-CPU image, the parallel run stalled with two video-protection tests waiting
+      # inside AVAssetReader.copyNextSampleBuffer while every cooperative thread was busy. A hang fails
+      # after 25 minutes with the test process's thread stacks, in the log and the test-stacks
+      # artifact. Same script as ArkavoKit's.
       - name: Test
-        run: scripts/test-with-stacks.sh --skip-build
+        run: scripts/test-with-stacks.sh --skip-build --no-parallel
         env:
-          HANG_AFTER: 600
+          HANG_AFTER: 1500
           STACKS_DIR: ${{ runner.temp }}/test-stacks
 
       - name: Keep the thread samples
