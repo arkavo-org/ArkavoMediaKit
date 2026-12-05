@@ -514,11 +514,11 @@ struct AuditSecurityNetworkTests {
 
     @Test("FairPlayEnvelopeKey rejects mismatched kid and cleartext HTTP; FairPlayKeyEnvelope rejects control chars & non-canonical rootSignature")
     func envelopeSecurityValidations() async throws {
-        let key = try TestKASKeyPair()
+        let key = try TestEnvelopeKey()
         let badKidBody = try JSONSerialization.data(withJSONObject: [
-            "alg": "RSA-OAEP",
+            "alg": "ML-KEM-1024",
             "kid": "00000000000000000000000000000000",
-            "publicKey": key.spkiPublicKeyPEM,
+            "publicKey": key.publicKeyPEM,
         ])
         #expect(throws: FairPlayEnvelopeKeyError.invalidResponse("kid does not match publicKey")) {
             _ = try FairPlayEnvelopeKey.parse(badKidBody, kasURL: URL(string: "https://platform.arkavo.net")!)
@@ -540,8 +540,8 @@ struct AuditSecurityNetworkTests {
         // Non-canonical rootSignature.sig (unused padding bits set) is rejected
         let policy = Data(#"{"uuid":"6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d","body":{}}"#.utf8)
         let files = ["master.m3u8": Data("m".utf8), "video.m3u8": Data("v".utf8)]
-        let pubKey = try TDFManifestBuilder(kasURL: URL(string: "https://platform.arkavo.net")!)
-            .publicKey(fromPEM: key.spkiPublicKeyPEM)
+        let pubKey = try FairPlayEnvelopeKey.publicKey(fromPEM: key.publicKeyPEM)
+        #expect(FairPlayEnvelopeKey.keyID(for: pubKey) == key.kid)
         let pkg = try FairPlayKeyEnvelope.build(
             componentKeys: [.init(component: .video, key: Data(repeating: 1, count: 16))],
             iv: Data(repeating: 2, count: 16),

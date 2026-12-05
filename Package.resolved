@@ -2,21 +2,12 @@
   "originHash" : "a6ac91c01916dc2555ac747c5f03eb9271f958483374a6e44663502508a93c42",
   "pins" : [
     {
-      "identity" : "cryptoswift",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/krzyzanowskim/CryptoSwift",
-      "state" : {
-        "revision" : "f2a627b84c1ff96f21ac2fcb623ab36142dd5512",
-        "version" : "1.10.0"
-      }
-    },
-    {
       "identity" : "opentdfkit",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/arkavo-org/OpenTDFKit",
       "state" : {
-        "revision" : "3512e279d371e19f1495be13be3229c2e24c8783",
-        "version" : "5.0.1"
+        "revision" : "cc3fc466573a6cec2f44ba34018b668cc735bed2",
+        "version" : "6.0.0"
       }
     },
     {

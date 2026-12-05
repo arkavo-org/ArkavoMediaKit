@@ -11,9 +11,9 @@ struct FairPlayKeyEnvelopeTests {
     let files = ["master.m3u8": Data("master".utf8), "video.m3u8": Data("video".utf8),
                  "video-init.mp4": Data([1, 2, 3]), "video-segment0.m4s": Data([4, 5, 6])]
 
-    @Test("one DEK decrypts the envelope; policy, root and segment bindings verify independently")
+    @Test("one ML-KEM-wrapped DEK decrypts the envelope; policy, root and segment bindings verify independently")
     func roundTrip() throws {
-        let kas = try TestKASKeyPair()
+        let kas = try TestEnvelopeKey()
         let mediaKey = Data(repeating: 7, count: 16), iv = Data(repeating: 8, count: 16)
         let package = try make(kas, mediaKey: mediaKey, iv: iv)
         let manifest = try #require(JSONSerialization.jsonObject(with: package.manifest) as? [String: Any])
@@ -26,9 +26,13 @@ struct FairPlayKeyEnvelopeTests {
         let accesses = try #require(info["keyAccess"] as? [[String: Any]])
         try #require(accesses.count == 1)
         #expect(accesses[0]["encryptedMetadata"] == nil)
+        #expect(accesses[0]["type"] as? String == "mlkem-wrapped")
+        #expect(accesses[0]["protocol"] as? String == "kas")
+        #expect(accesses[0]["url"] as? String == "https://platform.arkavo.net")
         #expect(accesses[0]["kid"] as? String == "test-kas")
         let wrapped = try #require(accesses[0]["wrappedKey"] as? String)
-        let dek = TDFCrypto.data(from: try TDFCrypto.unwrapSymmetricKeyWithRSA(privateKeyPEM: kas.privateKeyPEM, wrappedKey: wrapped))
+        #expect(Data(base64Encoded: wrapped)?.count == FairPlayKeyEnvelope.mlkemWrappedKeySize)
+        let dek = try kas.unwrap(wrapped)
         #expect(dek.count == 32)
         if let directory = ProcessInfo.processInfo.environment["ARKAVO_ENVELOPE_FIXTURE_DIR"] {
             let output = URL(fileURLWithPath: directory, isDirectory: true)
@@ -39,7 +43,8 @@ struct FairPlayKeyEnvelopeTests {
                 tempDir: output, manifestData: package.manifest, entryNames: files.keys.sorted() + ["0.payload"])
             try archive.write(to: output.appendingPathComponent("envelope.tdf"))
             try dek.write(to: output.appendingPathComponent("test-dek.bin"))
-            try Data(kas.privateKeyPEM.utf8).write(to: output.appendingPathComponent("test-kas-private.pem"))
+            // The disposable ML-KEM-1024 envelope private key: PKCS#8 PEM, seed-only form (`privateKeyPKCS8PEM`).
+            try Data(kas.privateKeyPKCS8PEM.utf8).write(to: output.appendingPathComponent("test-kas-private.pem"))
             try package.manifest.write(to: output.appendingPathComponent("manifest.json"))
         }
         let encodedPolicy = try #require(info["policy"] as? String)
@@ -82,22 +87,24 @@ struct FairPlayKeyEnvelopeTests {
 
     @Test("two track keys remain independent inside one payload and never become separate KAOs")
     func twoTracks() throws {
-        let kas = try TestKASKeyPair()
+        let kas = try TestEnvelopeKey()
         let package = try FairPlayKeyEnvelope.build(
             componentKeys: [.init(component: .video, key: Data(repeating: 1, count: 16)),
                             .init(component: .audio, key: Data(repeating: 2, count: 16))],
             iv: Data(repeating: 3, count: 16), assetID: "asset", policyJSON: policy, mediaFiles: files,
-            kasURL: URL(string: "https://platform.arkavo.net")!, publicKey: try TDFManifestBuilder(kasURL: URL(string: "https://platform.arkavo.net")!).publicKey(fromPEM: kas.publicKeyPEM))
+            kasURL: URL(string: "https://platform.arkavo.net")!, publicKey: kas.publicKey)
         let manifest = try #require(JSONSerialization.jsonObject(with: package.manifest) as? [String: Any])
         let info = try #require(manifest["encryptionInformation"] as? [String: Any])
         let accesses = try #require(info["keyAccess"] as? [[String: Any]])
         #expect(accesses.count == 1)
+        // Without a kasKeyID the KAO names the key's own kid.
+        #expect(accesses.first?["kid"] as? String == kas.kid)
         #expect(try FairPlayComponents.componentIDs(ofManifestJSON: package.manifest) == ["video", "audio"])
     }
 
     @Test("reserved profile and unsafe media paths are refused")
     func refusesInvalidInput() throws {
-        let kas = try TestKASKeyPair()
+        let kas = try TestEnvelopeKey()
         var unsafe = files
         unsafe["../video.m3u8"] = Data()
         #expect(throws: FairPlayKeyEnvelope.Error.invalidInventory) { try make(kas, mediaFiles: unsafe) }
@@ -107,7 +114,7 @@ struct FairPlayKeyEnvelopeTests {
 
     @Test("delegate sends encrypted payload to the KSM and receives only a CKC")
     func payloadTransport() async throws {
-        let package = try make(TestKASKeyPair())
+        let package = try make(TestEnvelopeKey())
         let manifest = FairPlayManifest(assetID: "asset", kasURL: "https://platform.arkavo.net", wrappedKey: "",
                                         algorithm: "AES-256-GCM", iv: "", tdfManifestJSON: package.manifest,
                                         tdfPayload: package.payload)
@@ -124,13 +131,13 @@ struct FairPlayKeyEnvelopeTests {
 
     @Test("a real two-track recording packages one OpenTDF payload and verifies every HLS file")
     func recordingArchive() async throws {
-        let kas = try TestKASKeyPair()
+        let kas = try TestEnvelopeKey()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let movie = try await SyntheticMovie.make(in: directory, sound: .aac(tracks: 1))
         let service = FMP4RecordingProtectionService(kasURL: URL(string: "https://platform.arkavo.net")!,
-                                                      kasPublicKeyPEM: kas.spkiPublicKeyPEM)
+                                                      kasPublicKeyPEM: kas.publicKeyPEM)
         let archive = try await service.protectVideo(videoURL: movie, assetID: "test-asset", policyJSON: policy,
                                                      profile: .keyEnvelope, kasKeyID: "test-kas")
         let zip = try Archive(data: archive, accessMode: .read)
@@ -154,20 +161,18 @@ struct FairPlayKeyEnvelopeTests {
             let output = URL(fileURLWithPath: path).appendingPathComponent("two-tracks", isDirectory: true)
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
             try archive.write(to: output.appendingPathComponent("envelope.tdf"))
-            try Data(kas.privateKeyPEM.utf8).write(to: output.appendingPathComponent("test-kas-private.pem"))
+            try Data(kas.privateKeyPKCS8PEM.utf8).write(to: output.appendingPathComponent("test-kas-private.pem"))
             let object = try #require(JSONSerialization.jsonObject(with: manifest) as? [String: Any])
             let info = try #require(object["encryptionInformation"] as? [String: Any])
             let accesses = try #require(info["keyAccess"] as? [[String: Any]])
             let wrapped = try #require(accesses.first?["wrappedKey"] as? String)
-            let dek = TDFCrypto.data(from: try TDFCrypto.unwrapSymmetricKeyWithRSA(
-                privateKeyPEM: kas.privateKeyPEM, wrappedKey: wrapped))
-            try dek.write(to: output.appendingPathComponent("test-dek.bin"))
+            try kas.unwrap(wrapped).write(to: output.appendingPathComponent("test-dek.bin"))
         }
     }
 
     @Test("missing or modified envelope fails before network requests")
     func missingPayload() async throws {
-        let package = try make(TestKASKeyPair())
+        let package = try make(TestEnvelopeKey())
         for payload in [nil, Data([1, 2, 3])] as [Data?] {
             let manifest = FairPlayManifest(assetID: "asset", kasURL: "https://platform.arkavo.net", wrappedKey: "",
                                             algorithm: "AES-256-GCM", iv: "", tdfManifestJSON: package.manifest,
@@ -182,7 +187,7 @@ struct FairPlayKeyEnvelopeTests {
 
     @Test("the payload is the entry payload.url names, whatever its name; nothing binds the name")
     func renamedPayloadReference() async throws {
-        let kas = try TestKASKeyPair()
+        let kas = try TestEnvelopeKey()
         let package = try make(kas)
         let renamed = try manifest(package.manifest, settingPayload: "url", to: "payload.bin")
         #expect(try FairPlayKeyEnvelope.payloadEntryName(ofManifestJSON: package.manifest) == "0.payload")
@@ -195,8 +200,7 @@ struct FairPlayKeyEnvelopeTests {
         let changedInfo = try #require(changed["encryptionInformation"] as? [String: Any])
         #expect(NSDictionary(dictionary: originalInfo).isEqual(to: changedInfo))
         let wrapped = try #require((originalInfo["keyAccess"] as? [[String: Any]])?.first?["wrappedKey"] as? String)
-        let dek = try TDFCrypto.data(from: TDFCrypto.unwrapSymmetricKeyWithRSA(privateKeyPEM: kas.privateKeyPEM,
-                                                                              wrappedKey: wrapped))
+        let dek = try kas.unwrap(wrapped)
 
         // An archive whose payload entry is payload.bin: the reader takes that entry and leaves the media.
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -250,7 +254,7 @@ struct FairPlayKeyEnvelopeTests {
         for name in unusable {
             #expect(!FairPlayKeyEnvelope.isPayloadEntryName(name), "\(name)")
         }
-        let package = try make(TestKASKeyPair())
+        let package = try make(TestEnvelopeKey())
         var mutations: [(String, Any?)] = unusable.map { ("url", $0) }
         mutations += [("url", 7), ("url", ["0.payload"]), ("url", nil), ("type", "remote"), ("protocol", "https"),
                       ("isEncrypted", false), ("isEncrypted", nil)]
@@ -271,12 +275,14 @@ struct FairPlayKeyEnvelopeTests {
         }
     }
 
-    @Test("only a wrapped KAS access with a canonical policy binding is admitted")
+    @Test("only an mlkem-wrapped (or pre-cutover wrapped) KAS access with a canonical policy binding is admitted")
     func invalidKeyAccess() throws {
-        let package = try make(TestKASKeyPair())
+        let package = try make(TestEnvelopeKey())
         let original = try #require(JSONSerialization.jsonObject(with: package.manifest) as? [String: Any])
         let mutations: [(String, Any)] = [
-            ("type", "remote"), ("protocol", "file"), ("wrappedKey", "invalid!"),
+            ("type", "remote"), ("type", "ec-wrapped"), ("protocol", "file"), ("wrappedKey", "invalid!"),
+            // An mlkem-wrapped key is the 1,638-byte DER, nothing shorter.
+            ("wrappedKey", Data(repeating: 1, count: 256).base64EncodedString()),
             ("policyBinding", ["alg": "HS256", "hash": "AA=="]),
             ("policyBinding", ["alg": "HS512", "hash": Data(repeating: 0, count: 32).base64EncodedString()]),
             ("encryptedMetadata", "e30="),
@@ -293,6 +299,17 @@ struct FairPlayKeyEnvelopeTests {
                 try FairPlayKeyEnvelope.validateManifest(bytes, payload: package.payload)
             }
         }
+        // A package made before the ML-KEM cutover (RSA-OAEP, `wrapped`) is still admitted: the license service
+        // opens it with its retired RSA key.
+        var legacy = original
+        var information = try #require(legacy["encryptionInformation"] as? [String: Any])
+        var accesses = try #require(information["keyAccess"] as? [[String: Any]])
+        accesses[0]["type"] = "wrapped"
+        accesses[0]["wrappedKey"] = Data(repeating: 1, count: 256).base64EncodedString()
+        information["keyAccess"] = accesses
+        legacy["encryptionInformation"] = information
+        let legacyBytes = try JSONSerialization.data(withJSONObject: legacy, options: [.sortedKeys, .withoutEscapingSlashes])
+        try FairPlayKeyEnvelope.validateManifest(legacyBytes, payload: package.payload)
     }
 
     @Test("classification validates complete JSON before inspecting a profile discriminator")
@@ -316,11 +333,11 @@ struct FairPlayKeyEnvelopeTests {
         return try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys, .withoutEscapingSlashes])
     }
 
-    private func make(_ kas: TestKASKeyPair, mediaKey: Data = Data(repeating: 7, count: 16),
+    private func make(_ kas: TestEnvelopeKey, mediaKey: Data = Data(repeating: 7, count: 16),
                       iv: Data = Data(repeating: 8, count: 16), mediaFiles: [String: Data]? = nil,
                       policyJSON: Data? = nil) throws -> FairPlayKeyEnvelope.Package {
         try FairPlayKeyEnvelope.build(componentKeys: [.init(component: .video, key: mediaKey)], iv: iv,
                                       assetID: "asset", policyJSON: policyJSON ?? policy, mediaFiles: mediaFiles ?? files,
-                                      kasURL: URL(string: "https://platform.arkavo.net")!, publicKey: try TDFManifestBuilder(kasURL: URL(string: "https://platform.arkavo.net")!).publicKey(fromPEM: kas.publicKeyPEM), kasKeyID: "test-kas")
+                                      kasURL: URL(string: "https://platform.arkavo.net")!, publicKey: kas.publicKey, kasKeyID: "test-kas")
     }
 }

@@ -1,0 +1,55 @@
+name: Build and test
+
+# swift build and swift test on every pull request and push to main. Uses the same
+# GitHub-hosted `xcode-27` image (macOS 27, Xcode 27.x) as ArkavoKit; the package
+# needs iOS/macOS 26 and OpenTDFKit 6. If that image is unavailable, switch to a
+# self-hosted macOS runner such as `[self-hosted, macOS, ARM64, m1max]`.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          swift --version
+          xcodebuild -version
+          echo "CPUs: $(sysctl -n hw.ncpu), active $(sysctl -n hw.activecpu)"
+
+      - name: Build
+        run: swift build --build-tests
+
+      # Serial: on this 3-CPU image, the parallel run stalled with two video-protection tests waiting
+      # inside AVAssetReader.copyNextSampleBuffer while every cooperative thread was busy. A hang fails
+      # after 25 minutes with the test process's thread stacks, in the log and the test-stacks
+      # artifact. Same script as ArkavoKit's.
+      - name: Test
+        run: scripts/test-with-stacks.sh --skip-build --no-parallel
+        env:
+          HANG_AFTER: 1500
+          STACKS_DIR: ${{ runner.temp }}/test-stacks
+
+      - name: Keep the thread samples
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-stacks
+          path: ${{ runner.temp }}/test-stacks
+          if-no-files-found: ignore

@@ -1,6 +1,6 @@
 import CryptoKit
 import Foundation
-import Security
+import OpenTDFKit
 
 /// OpenTDF 4.3 payload containing FairPlay keys, decrypted only by the license service.
 /// Media remains CBCS encrypted; the payload uses an independent 256-bit AES-GCM key.
@@ -11,6 +11,13 @@ public enum FairPlayKeyEnvelope {
     public static let payloadName = "0.payload"
     public static let maximumPayloadSize = 2_097_180
     public static let maximumFiles = 8_191
+    /// The key access object type `build` writes: the DEK wrapped to the license service's ML-KEM-1024 envelope key.
+    static let keyAccessType = "mlkem-wrapped"
+    /// The key access object type of packages made before the ML-KEM cutover (RSA-OAEP). The license service still
+    /// opens them; `build` never writes it.
+    static let legacyKeyAccessType = "wrapped"
+    /// The length of an `mlkem-wrapped` `wrappedKey` for a 32-byte DEK: the `MLKEMWrappedKey` DER.
+    static let mlkemWrappedKeySize = 1_638
 
     public enum Error: Swift.Error, Equatable {
         case invalidInventory, reservedPolicyMember, oversizedPayload, invalidIV, invalidProfile, invalidAssetID
@@ -43,6 +50,8 @@ public enum FairPlayKeyEnvelope {
     /// Validate the public envelope shape before contacting a license service. This does not
     /// authenticate policy/root bindings: only the KSM can do that with the unwrapped DEK.
     /// `payload` is the bytes of the entry `payloadEntryName(ofManifestJSON:)` names.
+    /// The key access object is `mlkem-wrapped` (a 1,638-byte `wrappedKey`), or `wrapped` for a package made
+    /// before the ML-KEM cutover.
     public static func validateManifest(_ manifestJSON: Data, payload: Data) throws {
         let manifest = try object(manifestJSON)
         _ = try payloadEntryName(in: manifest)
@@ -50,10 +59,12 @@ public enum FairPlayKeyEnvelope {
               let information = manifest["encryptionInformation"] as? [String: Any],
               information["type"] as? String == "split",
               let access = information["keyAccess"] as? [[String: Any]], access.count == 1,
-              access[0]["type"] as? String == "wrapped", access[0]["protocol"] as? String == "kas",
+              let accessType = access[0]["type"] as? String, access[0]["protocol"] as? String == "kas",
               let wrapped = access[0]["wrappedKey"] as? String,
               let wrappedBytes = Data(base64Encoded: wrapped), !wrappedBytes.isEmpty,
               wrappedBytes.base64EncodedString() == wrapped,
+              accessType == legacyKeyAccessType
+                  || (accessType == keyAccessType && wrappedBytes.count == mlkemWrappedKeySize),
               let binding = access[0]["policyBinding"] as? [String: String], binding["alg"] == "HS256",
               let hash = binding["hash"], let hashBytes = Data(base64Encoded: hash), hashBytes.count == 32,
               hashBytes.base64EncodedString() == hash, access[0]["encryptedMetadata"] == nil,
@@ -111,11 +122,13 @@ public enum FairPlayKeyEnvelope {
         else { throw Error.invalidInventory }
     }
 
-    /// Build one standard TDF payload and one KAO. The RSA-wrapped key is the independent
-    /// 32-byte envelope DEK, never a media key. No plaintext is put in encryptedMetadata.
+    /// Build one standard TDF payload and one `mlkem-wrapped` KAO. The wrapped key is the independent
+    /// 32-byte envelope DEK, never a media key, wrapped to `publicKey`, the license service's ML-KEM-1024 envelope
+    /// key. The KAO's `kid` is `kasKeyID`, or by default the key's own id (`FairPlayEnvelopeKey.keyID(for:)`).
+    /// No plaintext is put in encryptedMetadata.
     public static func build(
         componentKeys: [FairPlayComponentKey], iv: Data, assetID: String, policyJSON: Data,
-        mediaFiles: [String: Data], kasURL: URL, publicKey: SecKey, kasKeyID: String? = nil
+        mediaFiles: [String: Data], kasURL: URL, publicKey: MLKEM1024.PublicKey, kasKeyID: String? = nil
     ) throws -> Package {
         let digests = mediaFiles.mapValues { Data(SHA256.hash(data: $0)).base64EncodedString() }
         return try build(
@@ -128,7 +141,7 @@ public enum FairPlayKeyEnvelope {
     /// every media segment in RAM simultaneously.
     static func build(
         componentKeys: [FairPlayComponentKey], iv: Data, assetID: String, policyJSON: Data,
-        mediaDigests: [String: String], kasURL: URL, publicKey: SecKey, kasKeyID: String? = nil
+        mediaDigests: [String: String], kasURL: URL, publicKey: MLKEM1024.PublicKey, kasKeyID: String? = nil
     ) throws -> Package {
         guard iv.count == 16 else { throw Error.invalidIV }
         guard !assetID.isEmpty, assetID.utf8.count <= 1024 else { throw Error.invalidAssetID }
@@ -164,13 +177,13 @@ public enum FairPlayKeyEnvelope {
         // CryptoKit's combined representation is nonce(12) || ciphertext || tag(16).
         let payload = sealed.combined!
         let tag = sealed.tag
-        let wrappedKey = try TDFManifestBuilder(kasURL: kasURL).wrapKey(dekData, with: publicKey)
-        var access: [String: Any] = [
-            "type": "wrapped", "protocol": "kas", "url": kasURL.absoluteString,
+        let wrappedKey = try TDFCrypto.wrapSymmetricKeyWithMLKEM1024(publicKey: publicKey, symmetricKey: dek)
+        let access: [String: Any] = [
+            "type": keyAccessType, "protocol": "kas", "url": kasURL.absoluteString,
+            "kid": kasKeyID ?? FairPlayEnvelopeKey.keyID(for: publicKey),
             "wrappedKey": wrappedKey.base64EncodedString(),
             "policyBinding": ["alg": "HS256", "hash": FairPlayPolicy.binding(policyBase64: encodedPolicy, dek: dekData)],
         ]
-        if let kasKeyID { access["kid"] = kasKeyID }
         let root = Data(HMAC<SHA256>.authenticationCode(for: tag, using: dek)).base64EncodedString()
         let manifest: [String: Any] = [
             "schemaVersion": "4.3.0",

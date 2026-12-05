@@ -14,6 +14,13 @@ import Foundation
 public actor FMP4RecordingProtectionService {
     public enum PackagingProfile: Sendable { case legacyV2, keyEnvelope }
 
+    /// The key `protectVideo` wraps to: for `.legacyV2` the platform KAS RSA key, for `.keyEnvelope` the license
+    /// service's ML-KEM-1024 envelope key and the `kid` written on the KAO.
+    private enum WrappingKey {
+        case platformKAS(SecKey)
+        case envelope(MLKEM1024.PublicKey, kid: String)
+    }
+
     private let kasURL: URL
     private let kasPublicKeyPEM: String?
     /// Fetches the license service's envelope key for `.keyEnvelope` when no PEM was given.
@@ -23,9 +30,9 @@ public actor FMP4RecordingProtectionService {
     ///   - kasURL: KAS server root, e.g. `https://platform.arkavo.net`; the key access object names it. When
     ///     `kasPublicKeyPEM` is nil, the wrapping key is fetched from it: for `.legacyV2` the platform KAS key
     ///     (`kas/v2/kas_public_key`), for `.keyEnvelope` the license service's envelope key (`media/v1/envelope-key`).
-    ///   - kasPublicKeyPEM: The RSA public key to wrap to, when the caller already has it. Nothing is fetched. For
-    ///     `.keyEnvelope` it must be the license service's envelope key: an envelope wrapped to the platform KAS key
-    ///     is refused.
+    ///   - kasPublicKeyPEM: The public key to wrap to, when the caller already has it. Nothing is fetched. For
+    ///     `.legacyV2` the platform KAS RSA key. For `.keyEnvelope` the license service's ML-KEM-1024 envelope key
+    ///     (SubjectPublicKeyInfo PEM): any other key, RSA included, is refused.
     public init(kasURL: URL, kasPublicKeyPEM: String? = nil) {
         self.init(kasURL: kasURL, kasPublicKeyPEM: kasPublicKeyPEM, envelopeKeyHTTP: URLSessionFairPlayHTTP())
     }
@@ -54,20 +61,20 @@ public actor FMP4RecordingProtectionService {
     ///     - BOM-less UTF-8 without duplicate keys.
     ///     - Its `uuid` must be a lower-case UUID: each component's key URI is `skd://<uuid>/<id>`.
     ///     - Nil embeds `FairPlayPolicy.placeholderJSON()`, which the license service refuses (no data attributes).
-    ///   - profile: `.keyEnvelope` wraps one independent 32-byte DEK and encrypts media keys and inventory in
-    ///     the payload entry `0.payload`, which the manifest's `payload.url` names. Requires an envelope-aware KSM
-    ///     and player. Without `kasPublicKeyPEM`, it wraps the DEK to the license service's envelope key from
-    ///     `<kasURL>/media/v1/envelope-key`, never to the platform KAS key, which the license service refuses for an
-    ///     envelope. `.legacyV2` preserves deployed playback.
+    ///   - profile: `.keyEnvelope` wraps one independent 32-byte DEK with ML-KEM-1024 (`mlkem-wrapped`) and encrypts
+    ///     media keys and inventory in the payload entry `0.payload`, which the manifest's `payload.url` names.
+    ///     Requires an envelope-aware KSM and player. Without `kasPublicKeyPEM`, it wraps the DEK to the license
+    ///     service's envelope key from `<kasURL>/media/v1/envelope-key`, never to the platform KAS key, which the
+    ///     license service refuses for an envelope. `.legacyV2` preserves deployed playback.
     ///   - kasKeyID: The `kid` written on the envelope KAO, by which the license service picks the unwrapping key.
-    ///     It overrides the fetched envelope key's `kid`. With `kasPublicKeyPEM` it is the only `kid`: nil writes
-    ///     none. `.legacyV2` ignores it.
+    ///     It overrides the envelope key's own `kid` (the fetched one, or for `kasPublicKeyPEM` the id derived from
+    ///     the key). `.legacyV2` ignores it.
     /// - Returns: The TDF ZIP archive.
     /// - Throws: `FMP4ProtectionError.packagingFailed` for more than 4,093 segments, an archive over 4,294,967,295
     ///   bytes (a ZIP without ZIP64), a source whose NAL unit lengths are not 4 bytes, or a video sample of more than 42
     ///   subsamples; `unsupportedAudio` for sound that cannot be made into an audio component covering the video,
-    ///   rather than drop it. `FairPlayEnvelopeKeyError` when `.keyEnvelope` without `kasPublicKeyPEM` gets no usable
-    ///   envelope key.
+    ///   rather than drop it. `FairPlayEnvelopeKeyError` when `.keyEnvelope` gets no usable envelope key, fetched or
+    ///   given as `kasPublicKeyPEM`.
     public func protectVideo(
         videoURL: URL,
         assetID: String,
@@ -132,17 +139,20 @@ public actor FMP4RecordingProtectionService {
         // 3. Wrap each key with the KAS public key, under the policy with its component list
         print("🔐 Wrapping content keys with KAS public key...")
         let manifestBuilder = TDFManifestBuilder(kasURL: kasURL)
-        let kasKey: SecKey
-        var envelopeKeyID = kasKeyID
-        if let pem = kasPublicKeyPEM {
-            kasKey = try manifestBuilder.publicKey(fromPEM: pem)
-        } else if profile == .keyEnvelope {
+        let wrappingKey: WrappingKey
+        switch (profile, kasPublicKeyPEM) {
+        case let (.keyEnvelope, pem?):
+            // The caller's kid wins over the one derived from the key.
+            let key = try FairPlayEnvelopeKey.publicKey(fromPEM: pem)
+            wrappingKey = .envelope(key, kid: kasKeyID ?? FairPlayEnvelopeKey.keyID(for: key))
+        case (.keyEnvelope, nil):
             // The license service's KSM-only key, never the platform KAS key. The caller's kid wins over its own.
             let envelopeKey = try await FairPlayEnvelopeKey.fetch(kasURL: kasURL, http: envelopeKeyHTTP)
-            kasKey = envelopeKey.publicKey
-            envelopeKeyID = kasKeyID ?? envelopeKey.kid
-        } else {
-            kasKey = try await manifestBuilder.fetchKASPublicKey()
+            wrappingKey = .envelope(envelopeKey.publicKey, kid: kasKeyID ?? envelopeKey.kid)
+        case let (.legacyV2, pem?):
+            wrappingKey = .platformKAS(try manifestBuilder.publicKey(fromPEM: pem))
+        case (.legacyV2, nil):
+            wrappingKey = .platformKAS(try await manifestBuilder.fetchKASPublicKey())
         }
 
         // 4. The video component: one H.264 track, 1:9 pattern encrypted under the video key
@@ -366,18 +376,19 @@ public actor FMP4RecordingProtectionService {
             [FairPlayPackage.playlistName(component), FairPlayPackage.initName(component)]
                 + durations.indices.map { FairPlayPackage.segmentName(component, index: $0) }
         }
-        if profile == .keyEnvelope {
+        switch wrappingKey {
+        case let .envelope(envelopeKey, kid):
             // Stream-hash each media file from disk instead of loading the entire video into RAM
             let mediaDigests = try Dictionary(uniqueKeysWithValues: entryNames.map {
                 ($0, try Self.sha256Base64(ofFileAt: tempDir.appendingPathComponent($0)))
             })
             let envelope = try FairPlayKeyEnvelope.build(
                 componentKeys: componentKeys, iv: constantIV, assetID: assetID, policyJSON: policy,
-                mediaDigests: mediaDigests, kasURL: kasURL, publicKey: kasKey, kasKeyID: envelopeKeyID)
+                mediaDigests: mediaDigests, kasURL: kasURL, publicKey: envelopeKey, kasKeyID: kid)
             enhancedManifestData = envelope.manifest
             try envelope.payload.write(to: tempDir.appendingPathComponent(FairPlayKeyEnvelope.payloadName))
             entryNames.append(FairPlayKeyEnvelope.payloadName)
-        } else {
+        case let .platformKAS(kasKey):
             let manifest = try manifestBuilder.buildManifest(
                 componentKeys: componentKeys, iv: constantIV, policyJSON: policy, publicKey: kasKey)
             enhancedManifestData = try addFMP4Metadata(

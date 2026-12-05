@@ -6,15 +6,15 @@ import Testing
 import ZIPFoundation
 @testable import ArkavoMediaKit
 
-/// `.keyEnvelope` wraps its DEK to the license service's envelope key from `media/v1/envelope-key`, never to the
-/// platform KAS key; `.legacyV2` keeps fetching the KAS key. Stubbed HTTP only: nothing reaches a network.
+/// `.keyEnvelope` wraps its DEK to the license service's ML-KEM-1024 envelope key from `media/v1/envelope-key`, never
+/// to the platform KAS key; `.legacyV2` keeps fetching the KAS key. Stubbed HTTP only: nothing reaches a network.
 @Suite("FairPlay envelope key fetch")
 struct FairPlayEnvelopeKeyTests {
     let policy = Data(#"{"body":{"dataAttributes":[{"attribute":"https://patreon.arkavo.com/attr/campaign-tier/value/13167240_24457368"}],"dissem":[]},"uuid":"6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d"}"#.utf8)
 
-    @Test("without a PEM, the envelope DEK is wrapped to the fetched envelope key and the KAO names its kid")
+    @Test("without a PEM, the envelope DEK is ML-KEM wrapped to the fetched envelope key and the KAO names its kid")
     func fetchedKeyWrapsTheDEK() async throws {
-        let platformKAS = try TestKASKeyPair(), envelopeKey = try TestKASKeyPair()
+        let platformKAS = try TestKASKeyPair(), envelopeKey = try TestEnvelopeKey()
         let kasURL = PlatformKASProtocol.serve(platformKAS.spkiPublicKeyPEM)
         let licenseService = try EnvelopeKeyService(serving: envelopeKey)
         let service = FMP4RecordingProtectionService(kasURL: kasURL, kasPublicKeyPEM: nil,
@@ -27,11 +27,14 @@ struct FairPlayEnvelopeKeyTests {
         #expect(PlatformKASProtocol.paths(kasURL).isEmpty)
         let accesses = try #require(info["keyAccess"] as? [[String: Any]])
         try #require(accesses.count == 1)
-        #expect(accesses[0]["kid"] as? String == envelopeKey.envelopeKeyID)
+        #expect(accesses[0]["type"] as? String == "mlkem-wrapped")
+        #expect(accesses[0]["protocol"] as? String == "kas")
+        #expect(accesses[0]["kid"] as? String == envelopeKey.kid)
         #expect(accesses[0]["url"] as? String == kasURL.absoluteString)
+        #expect(accesses[0]["encryptedMetadata"] == nil)
         let wrapped = try #require(accesses[0]["wrappedKey"] as? String)
-        let dek = TDFCrypto.data(from: try TDFCrypto.unwrapSymmetricKeyWithRSA(
-            privateKeyPEM: envelopeKey.privateKeyPEM, wrappedKey: wrapped))
+        #expect(Data(base64Encoded: wrapped)?.count == 1_638)
+        let dek = try envelopeKey.unwrap(wrapped)
         #expect(dek.count == 32)
         // The unwrapped key is the DEK: it reproduces the policy binding.
         let encodedPolicy = try #require(info["policy"] as? String)
@@ -40,11 +43,12 @@ struct FairPlayEnvelopeKeyTests {
         #expect(throws: (any Error).self) {
             try TDFCrypto.unwrapSymmetricKeyWithRSA(privateKeyPEM: platformKAS.privateKeyPEM, wrappedKey: wrapped)
         }
+        #expect(throws: (any Error).self) { try TestEnvelopeKey().unwrap(wrapped) }
     }
 
     @Test("an explicit kasKeyID overrides the fetched kid")
     func explicitKeyIDWins() async throws {
-        let envelopeKey = try TestKASKeyPair()
+        let envelopeKey = try TestEnvelopeKey()
         let kasURL = PlatformKASProtocol.serve(try TestKASKeyPair().spkiPublicKeyPEM)
         let licenseService = try EnvelopeKeyService(serving: envelopeKey)
         let service = FMP4RecordingProtectionService(kasURL: kasURL, kasPublicKeyPEM: nil,
@@ -55,22 +59,38 @@ struct FairPlayEnvelopeKeyTests {
         let access = try #require((info["keyAccess"] as? [[String: Any]])?.first)
         #expect(access["kid"] as? String == "caller-kid")
         let wrapped = try #require(access["wrappedKey"] as? String)
-        _ = try TDFCrypto.unwrapSymmetricKeyWithRSA(privateKeyPEM: envelopeKey.privateKeyPEM, wrappedKey: wrapped)
+        _ = try envelopeKey.unwrap(wrapped)
     }
 
-    @Test("an explicit PEM is wrapped to as given, with the caller's kid or none, and nothing is fetched")
+    @Test("an explicit PEM is wrapped to as given, with the caller's kid or the key's own, and nothing is fetched")
     func explicitPEMSkipsTheFetch() async throws {
-        let envelopeKey = try TestKASKeyPair()
+        let envelopeKey = try TestEnvelopeKey()
         let kasURL = PlatformKASProtocol.serve(try TestKASKeyPair().spkiPublicKeyPEM)
         let licenseService = EnvelopeKeyService(status: 503)
-        let service = FMP4RecordingProtectionService(kasURL: kasURL, kasPublicKeyPEM: envelopeKey.spkiPublicKeyPEM,
+        let service = FMP4RecordingProtectionService(kasURL: kasURL, kasPublicKeyPEM: envelopeKey.publicKeyPEM,
                                                      envelopeKeyHTTP: licenseService)
         for kasKeyID in ["caller-kid", nil] as [String?] {
             let info = try await encryptionInformation(service, profile: .keyEnvelope, kasKeyID: kasKeyID)
             let access = try #require((info["keyAccess"] as? [[String: Any]])?.first)
-            #expect(access["kid"] as? String == kasKeyID)
+            #expect(access["type"] as? String == "mlkem-wrapped")
+            #expect(access["kid"] as? String == kasKeyID ?? envelopeKey.kid)
             let wrapped = try #require(access["wrappedKey"] as? String)
-            _ = try TDFCrypto.unwrapSymmetricKeyWithRSA(privateKeyPEM: envelopeKey.privateKeyPEM, wrappedKey: wrapped)
+            _ = try envelopeKey.unwrap(wrapped)
+        }
+        #expect(await licenseService.requests.isEmpty)
+        #expect(PlatformKASProtocol.paths(kasURL).isEmpty)
+    }
+
+    @Test("an RSA PEM for .keyEnvelope is refused: new packages are never RSA wrapped")
+    func explicitRSAPEMIsRefused() async throws {
+        let rsa = try TestKASKeyPair()
+        let kasURL = PlatformKASProtocol.serve(rsa.spkiPublicKeyPEM)
+        let licenseService = EnvelopeKeyService(status: 503)
+        let service = FMP4RecordingProtectionService(kasURL: kasURL, kasPublicKeyPEM: rsa.spkiPublicKeyPEM,
+                                                     envelopeKeyHTTP: licenseService)
+        await #expect(throws: FairPlayEnvelopeKeyError.invalidPublicKey(
+            String(describing: TDFCryptoError.invalidMLKEMPublicKey))) {
+            _ = try await encryptionInformation(service, profile: .keyEnvelope, kasKeyID: "caller-kid")
         }
         #expect(await licenseService.requests.isEmpty)
         #expect(PlatformKASProtocol.paths(kasURL).isEmpty)
@@ -80,7 +100,7 @@ struct FairPlayEnvelopeKeyTests {
     func legacyNeverFetchesTheEnvelopeKey() async throws {
         let platformKAS = try TestKASKeyPair()
         let kasURL = PlatformKASProtocol.serve(platformKAS.spkiPublicKeyPEM)
-        let licenseService = try EnvelopeKeyService(serving: try TestKASKeyPair())
+        let licenseService = try EnvelopeKeyService(serving: try TestEnvelopeKey())
         let service = FMP4RecordingProtectionService(kasURL: kasURL, kasPublicKeyPEM: nil,
                                                      envelopeKeyHTTP: licenseService)
         let info = try await encryptionInformation(service, profile: .legacyV2, kasKeyID: "ignored")
@@ -97,34 +117,41 @@ struct FairPlayEnvelopeKeyTests {
 
     /// A response the envelope-key fetch refuses.
     enum Refused: String, CaseIterable, Sendable {
-        case notFound, serverError, profileOff, wrongAlgorithm, unparseableKey, weakKey, noKid, notJSON
+        case notFound, serverError, profileOff, legacyRSA, wrongAlgorithm, unparseableKey, rsaKey, noKid, notJSON
     }
 
-    @Test("anything but a 200 RSA-OAEP answer with a kid and a usable RSA key throws", arguments: Refused.allCases)
+    @Test("anything but a 200 ML-KEM-1024 answer with a kid and a usable ML-KEM-1024 key throws",
+          arguments: Refused.allCases)
     func refusedResponse(_ refused: Refused) async throws {
-        let key = try TestKASKeyPair()
+        let key = try TestEnvelopeKey()
+        let notMLKEM = String(describing: TDFCryptoError.invalidMLKEMPublicKey)
         let (status, body, expected): (Int, Data, FairPlayEnvelopeKeyError) = switch refused {
         case .notFound:
             (404, Data(), .unexpectedStatus(404))
         case .serverError:
-            (500, try EnvelopeKeyService.body(kid: key.envelopeKeyID, publicKey: key.spkiPublicKeyPEM),
-             .unexpectedStatus(500))
+            (500, try EnvelopeKeyService.body(kid: key.kid, publicKey: key.publicKeyPEM), .unexpectedStatus(500))
         case .profileOff:
             (503, Data(#"{"error":"envelope profile disabled"}"#.utf8), .unexpectedStatus(503))
+        case .legacyRSA:
+            // The pre-cutover answer: an RSA-OAEP key is refused, with no RSA fallback.
+            (200, try EnvelopeKeyService.body(kid: "1f201402fd6b5f39c8b26994a2848c46", alg: "RSA-OAEP",
+                                              publicKey: try TestKASKeyPair().spkiPublicKeyPEM),
+             .unsupportedAlgorithm("RSA-OAEP"))
         case .wrongAlgorithm:
-            (200, try EnvelopeKeyService.body(kid: key.envelopeKeyID, alg: "RSA1_5", publicKey: key.spkiPublicKeyPEM),
-             .unsupportedAlgorithm("RSA1_5"))
+            (200, try EnvelopeKeyService.body(kid: key.kid, alg: "ML-KEM-768", publicKey: key.publicKeyPEM),
+             .unsupportedAlgorithm("ML-KEM-768"))
         case .unparseableKey:
             (200, try EnvelopeKeyService.body(kid: "1f201402fd6b5f39c8b26994a2848c46",
                                               publicKey: "-----BEGIN PUBLIC KEY-----\nbm90IGEga2V5\n-----END PUBLIC KEY-----"),
-             .invalidPublicKey(TDFManifestBuilder.TDFError.invalidPublicKeyFormat.localizedDescription))
-        case .weakKey:
-            (200, try EnvelopeKeyService.body(kid: "weak", publicKey: try TestKASKeyPair(bits: 1024).spkiPublicKeyPEM),
-             .invalidPublicKey(TDFManifestBuilder.TDFError.weakPublicKey(bits: 1024).localizedDescription))
+             .invalidPublicKey(notMLKEM))
+        case .rsaKey:
+            (200, try EnvelopeKeyService.body(kid: "1f201402fd6b5f39c8b26994a2848c46",
+                                              publicKey: try TestKASKeyPair().spkiPublicKeyPEM),
+             .invalidPublicKey(notMLKEM))
         case .noKid:
-            (200, try EnvelopeKeyService.body(kid: nil, publicKey: key.spkiPublicKeyPEM), .invalidResponse("no kid"))
+            (200, try EnvelopeKeyService.body(kid: nil, publicKey: key.publicKeyPEM), .invalidResponse("no kid"))
         case .notJSON:
-            (200, Data(key.spkiPublicKeyPEM.utf8), .invalidResponse("the body is not a JSON object"))
+            (200, Data(key.publicKeyPEM.utf8), .invalidResponse("the body is not a JSON object"))
         }
         let licenseService = EnvelopeKeyService(status: status, body: body)
         let error = await #expect(throws: expected) {
@@ -167,16 +194,6 @@ struct FairPlayEnvelopeKeyTests {
     }
 }
 
-private extension TestKASKeyPair {
-    /// The license service's kid for this key: the first 32 lowercase hex characters of SHA-256 over its SPKI DER.
-    var envelopeKeyID: String {
-        // The body's lines end in CRLF (`.lineLength64Characters`).
-        let base64 = spkiPublicKeyPEM.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("-----") }.joined()
-        let digest = SHA256.hash(data: Data(base64Encoded: base64)!)
-        return String(digest.map { String(format: "%02x", $0) }.joined().prefix(32))
-    }
-}
-
 /// The license service's `media/v1/envelope-key`: one scripted answer to every request, each request recorded.
 actor EnvelopeKeyService: FairPlayHTTP {
     private(set) var requests: [URLRequest] = []
@@ -188,13 +205,13 @@ actor EnvelopeKeyService: FairPlayHTTP {
         self.body = body
     }
 
-    /// Serves `key` as the live endpoint does: 200 and `{"kid", "alg": "RSA-OAEP", "publicKey"}`.
-    init(serving key: TestKASKeyPair) throws {
-        self.init(status: 200, body: try Self.body(kid: key.envelopeKeyID, publicKey: key.spkiPublicKeyPEM))
+    /// Serves `key` as the live endpoint does: 200 and `{"kid", "alg": "ML-KEM-1024", "publicKey"}`.
+    init(serving key: TestEnvelopeKey) throws {
+        self.init(status: 200, body: try Self.body(kid: key.kid, publicKey: key.publicKeyPEM))
     }
 
     /// An envelope-key response body; a nil `kid` leaves it out.
-    static func body(kid: String?, alg: String = "RSA-OAEP", publicKey: String) throws -> Data {
+    static func body(kid: String?, alg: String = "ML-KEM-1024", publicKey: String) throws -> Data {
         var object = ["alg": alg, "publicKey": publicKey]
         object["kid"] = kid
         return try JSONSerialization.data(withJSONObject: object)
