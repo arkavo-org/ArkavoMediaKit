@@ -20,7 +20,14 @@ not `.` or `..`, without `/` or `\`, not `manifest.json` and not a served HLS na
 other reference throws `invalidPayloadReference`. Neither the policy binding, the root
 signature nor the segment hash covers the descriptor, so the name is not bound.
 
-One random 32-byte DEK is RSA-OAEP-SHA1 wrapped in a single KAO. Each media track
+One random 32-byte DEK is wrapped with ML-KEM-1024 in a single KAO of `type:
+"mlkem-wrapped"` (`protocol: kas`, the KAS `url`, the envelope key's `kid`). Its
+`wrappedKey` is base64 of the 1,638-byte DER `MLKEMWrappedKey ::= SEQUENCE { [0]
+1,568-byte ML-KEM ciphertext, [1] nonce ‖ AES-256-GCM ciphertext ‖ tag }`, made by
+OpenTDFKit's `TDFCrypto.wrapSymmetricKeyWithMLKEM1024`; the ML-KEM shared secret is the
+AES-256-GCM key. New packages are never RSA-wrapped. Packages made before the ML-KEM
+cutover carry a `type: "wrapped"` (RSA-OAEP-SHA1) KAO; players still admit them, and
+the license service opens them with its retired RSA key. Each media track
 keeps its own independent 16-byte CBCS key. No track key appears in a KAO or in
 public metadata. `encryptedMetadata` is omitted. The KAO policy binding is
 base64(HMAC-SHA256(DEK, UTF8(base64(policyJSON)))).
@@ -77,25 +84,28 @@ secret bindings before returning the CKC. Only the KSM decrypts track keys.
 
 ## Getting the wrapping key
 
-The DEK is wrapped to the license service's envelope key, a KSM-only RSA key. It is
+The DEK is wrapped to the license service's envelope key, a KSM-only ML-KEM-1024 key. It is
 never the platform KAS key: the license service refuses an envelope wrapped to that,
 and the packager never falls back to it. The service publishes the key
 unauthenticated, below the KAS server root (`kasURL`, e.g. `https://platform.arkavo.net`):
 
 ```
 GET <kasURL>/media/v1/envelope-key
-200 {"kid": "<32 lowercase hex>", "alg": "RSA-OAEP", "publicKey": "-----BEGIN PUBLIC KEY-----..."}
+200 {"kid": "<32 lowercase hex>", "alg": "ML-KEM-1024", "publicKey": "-----BEGIN PUBLIC KEY-----..."}
 ```
 
-`kid` is the first 32 lowercase hex characters of SHA-256 over the key's
+`publicKey` is a SubjectPublicKeyInfo PEM with OID 2.16.840.1.101.3.4.4.3
+(id-alg-ml-kem-1024). `kid` is the first 32 lowercase hex characters of SHA-256 over the key's
 SubjectPublicKeyInfo DER. The license service picks the unwrapping key by it, so the
 packager writes it on the KAO. The service answers 503 when the profile is turned off.
 
 With no `kasPublicKeyPEM`, `.keyEnvelope` fetches this key. It requires HTTP 200,
-`alg: RSA-OAEP`, a non-empty `kid` and an RSA public key of at least 2048 bits, and
-otherwise throws `FairPlayEnvelopeKeyError`. It writes the fetched `kid` unless the
-caller passes `kasKeyID`, which wins. A caller that passes `kasPublicKeyPEM` must pass
-this key; it is used as given with the caller's `kasKeyID`, and nothing is fetched.
+`alg: ML-KEM-1024`, a non-empty `kid`, an ML-KEM-1024 public key and a `kid` that
+matches it, and otherwise throws `FairPlayEnvelopeKeyError`; an `RSA-OAEP` answer is
+refused. It writes the fetched `kid` unless the caller passes `kasKeyID`, which wins.
+A caller that passes `kasPublicKeyPEM` must pass this key (an RSA key is refused); it
+is used as given, nothing is fetched, and the KAO names the caller's `kasKeyID` or
+else the `kid` derived from the key.
 `.legacyV2` still fetches the platform KAS key (`kas/v2/kas_public_key`) and never
 this one.
 
@@ -109,7 +119,7 @@ curl -s https://platform.arkavo.net/media/v1/envelope-key | jq -r .publicKey \
 ## Verification
 
 `swift test --filter 'FairPlayKeyEnvelopeTests|FairPlayEnvelopeKeyTests|TDFContentKeyDelegate|FairPlayComponentsTests'`
-covers the RSA/AES-GCM round trip, policy/root bindings, ciphertext and media
+covers the ML-KEM-1024/AES-GCM round trip, policy/root bindings, ciphertext and media
 mutation, encrypted payload transport, fail-closed missing payload, a real
 synthetic video+AAC packaging run, and the envelope-key fetch against stubbed
 responses. To export test-only archives and keys:
@@ -119,7 +129,10 @@ ARKAVO_ENVELOPE_FIXTURE_DIR=/tmp/arkavo-envelope-fixture swift test --filter Fai
 ```
 
 These fixtures use fresh disposable cryptographic keys. They contain no production
-credentials. Device FairPlay playback still requires an envelope-capable deployed
+credentials. `test-kas-private.pem` is the disposable ML-KEM-1024 envelope private key
+as a PKCS#8 `PRIVATE KEY` PEM in the seed-only form (the 64-byte FIPS 203 seed
+`d ‖ z`, tagged `[0]`, as Go `crypto/mlkem` writes it); its last 64 DER bytes are the
+seed. `test-dek.bin` is the unwrapped 32-byte DEK. Device FairPlay playback still requires an envelope-capable deployed
 KSM and signed client; unit and cross-SDK decryption do not establish that result.
 
 The pinned Go reference check is reproducible with:
