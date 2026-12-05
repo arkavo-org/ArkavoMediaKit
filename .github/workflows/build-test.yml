@@ -1,0 +1,39 @@
+name: Build and test
+
+# swift build and swift test on every pull request and push to main. Uses the same
+# GitHub-hosted `xcode-27` image (macOS 27, Xcode 27.x) as ArkavoKit; the package
+# needs iOS/macOS 26 and OpenTDFKit 6. If that image is unavailable, switch to a
+# self-hosted macOS runner such as `[self-hosted, macOS, ARM64, m1max]`.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Build
+        run: swift build --build-tests
+
+      - name: Test
+        run: swift test --skip-build
