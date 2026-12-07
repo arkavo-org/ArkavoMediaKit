@@ -304,7 +304,7 @@ struct FMP4ProtectSoundTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let protected = try await protect(.aac(tracks: 1), frames: 240, in: dir)
         let manifestData = try #require(protected.files["manifest.json"])
-        let uuid = try #require(FairPlayPolicy.uuid(ofManifestJSON: manifestData))
+        let uuid = try FairPlayPolicy.policyID(ofManifestJSON: manifestData)
         let manifest = try #require(JSONSerialization.jsonObject(with: manifestData) as? [String: Any])
         let method = try #require((manifest["encryptionInformation"] as? [String: Any])?["method"] as? [String: Any])
         let ivBase64 = try #require(method["iv"] as? String)

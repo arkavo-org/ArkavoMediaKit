@@ -67,19 +67,46 @@ public enum FairPlayPolicy {
         return raw
     }
 
-    /// The `uuid` of the policy in a TDF manifest's `encryptionInformation.policy`,
-    /// read as arks reads it: any non-empty string, verbatim. Unlike
-    /// `uuid(ofPolicyJSON:)` this does not judge the policy (it reads archives
-    /// already made, which arks decides on); nil when there is none.
-    static func uuid(ofManifestJSON json: Data) -> String? {
+    /// The Policy ID of a TDF manifest: the `uuid` of the policy in its `encryptionInformation.policy`
+    /// (`policyID(ofPolicyBase64:)`). Throws `missingUUID` when the manifest has no policy.
+    static func policyID(ofManifestJSON json: Data) throws -> String {
         guard let manifest = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
               let info = manifest["encryptionInformation"] as? [String: Any],
-              let policyBase64 = info["policy"] as? String,
-              let policyData = Data(base64Encoded: policyBase64),
+              let policyBase64 = info["policy"] as? String
+        else { throw Error.missingUUID }
+        return try policyID(ofPolicyBase64: policyBase64)
+    }
+
+    /// The Policy ID of a protected item: the `uuid` of its base64 policy, lowercased. The Policy ID is the item's one
+    /// identifier. A reader takes it in the hyphenated 8-4-4-4-12 form in either case (`isUUIDShaped(_:)`) and
+    /// lowercases it before any use, as the node, the license service (arkavo-rs#198) and the viewer read it; a writer
+    /// emits lowercase only (`uuid(ofPolicyJSON:)`).
+    ///
+    /// Throws `missingUUID` when the policy is unreadable or has no `uuid`, and `invalidUUID` when the `uuid` is in any
+    /// other form (a name, 32 bare hex digits, `{braced}`, `urn:uuid:`): such an item has no Policy ID, so no key is
+    /// asked for. Unlike `uuid(ofPolicyJSON:)` this judges only the `uuid` of an item already made: use it to read a
+    /// package's Policy ID, and `uuid(ofPolicyJSON:)` to check a policy before writing one.
+    public static func policyID(ofPolicyBase64 base64: String) throws -> String {
+        guard let policyData = Data(base64Encoded: base64),
               let policy = try? JSONSerialization.jsonObject(with: policyData) as? [String: Any],
               let uuid = policy["uuid"] as? String, !uuid.isEmpty
-        else { return nil }
-        return uuid
+        else { throw Error.missingUUID }
+        guard isUUIDShaped(uuid) else { throw Error.invalidUUID(uuid) }
+        return uuid.lowercased()
+    }
+
+    /// Whether `value` is written as a Policy ID: 36 bytes, `-` at offsets 8, 13, 18 and 23 and a hex digit of either
+    /// case everywhere else. ArkavoKit's catalog check, the node and the license service classify the same way.
+    static func isUUIDShaped(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        guard bytes.count == 36 else { return false }
+        return bytes.indices.allSatisfy { index in
+            let byte = bytes[index]
+            if [8, 13, 18, 23].contains(index) { return byte == UInt8(ascii: "-") }
+            return (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
+                || (UInt8(ascii: "a")...UInt8(ascii: "f")).contains(byte)
+                || (UInt8(ascii: "A")...UInt8(ascii: "F")).contains(byte)
+        }
     }
 
     /// BOM-less UTF-8, no NUL bytes (so not UTF-16 or UTF-32), opening with `{`.
