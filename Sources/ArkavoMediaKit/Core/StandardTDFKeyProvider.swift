@@ -121,9 +121,10 @@ public actor StandardTDFKeyProvider {
     ///   - assetID: Asset identifier
     ///   - segmentIndex: Segment index
     ///   - policy: Media DRM policy
-    ///   - policyJSON: Standard TDF policy JSON
+    ///   - policyJSON: Standard TDF policy JSON. Its `uuid` is the Policy ID and must be a lower-case canonical UUID
+    ///     (`FairPlayPolicy.uuid(ofPolicyJSON:)`).
     /// - Returns: TDF archive data and symmetric key
-    /// - Throws: KeyProviderError if wrapping fails
+    /// - Throws: `FairPlayPolicy.Error` for a policy without a Policy ID; KeyProviderError if wrapping fails
     public func generateWrappedSegmentKey(
         assetID: String,
         segmentIndex: Int,
@@ -132,6 +133,7 @@ public actor StandardTDFKeyProvider {
     ) async throws -> (tdfArchive: Data, symmetricKey: SymmetricKey) {
         // Validate asset ID
         try InputValidator.validateAssetID(assetID)
+        _ = try FairPlayPolicy.uuid(ofPolicyJSON: policyJSON)
 
         // Generate symmetric key for manifest
         let symmetricKey = try TDFCrypto.generateSymmetricKey()

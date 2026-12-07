@@ -245,6 +245,51 @@ struct TDFContentKeyDelegateComponentTests {
         #expect(keyRequests.map { $0.body["sessionId"] } == ["session-1", "session-2"])
     }
 
+    @Test("A Policy ID written in upper case is sent lower case, and a playlist naming it in either case is answered")
+    func upperCasePolicyID() async throws {
+        let keys = [FairPlayComponentKey(component: .video, key: Data(repeating: 1, count: 16)),
+                    FairPlayComponentKey(component: .audio, key: Data(repeating: 2, count: 16))]
+        let lowerPolicy = try FairPlayComponents.insert(keys, intoPolicyJSON: Data(
+            #"{"body":{"dataAttributes":[{"attribute":"https://patreon.arkavo.com/attr/campaign-tier/value/13167240_24457368"}],"dissem":[]},"uuid":"\#(Self.uuid)"}"#.utf8))
+        let upper = Self.uuid.uppercased()
+        let policy = Data(String(decoding: lowerPolicy, as: UTF8.self).replacingOccurrences(of: Self.uuid, with: upper).utf8)
+        let manifest = try Self.manifest(policy: policy)
+        let service = FakeMediaService()
+        let (delegate, outcomes) = Self.delegate(manifest: manifest, service: service)
+        #expect(delegate.keyIdentifiers == [Self.video, Self.audio])
+
+        let video = FakeKeyRequest("skd://\(upper)/video"), audio = FakeKeyRequest(Self.audio)
+        await Self.answerAndAccept(delegate, video, audio)
+
+        #expect(await outcomes.reported() == ["ready"])
+        #expect(video.contentIdentifiers == ["\(Self.uuid)/video"])
+        #expect(audio.contentIdentifiers == ["\(Self.uuid)/audio"])
+        let calls = await service.calls
+        #expect(calls.filter { $0.route == "POST session/start" }.map { $0.body["assetId"] } == [Self.uuid, Self.uuid])
+        let keyRequests = calls.filter { $0.route == "POST key-request" }
+        #expect(keyRequests.map { $0.body["assetId"] } == [Self.uuid, Self.uuid])
+        // The policy goes as written: its binding covers the policy's bytes, upper-case uuid and all.
+        let sentPolicies = keyRequests.map { call -> String? in
+            guard let encoded = call.body["tdfManifest"], let data = Data(base64Encoded: encoded),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return nil }
+            return (object["encryptionInformation"] as? [String: Any])?["policy"] as? String
+        }
+        #expect(sentPolicies == [policy.base64EncodedString(), policy.base64EncodedString()])
+    }
+
+    @Test("Only the uuid part of a playlist's key URI may differ in case: the scheme and the component are exact",
+          arguments: ["skd://3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b/VIDEO", "SKD://3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b/video",
+                      "skd://3F1C9E2A-7B4D-4E8F-9A21-5C6D7E8F9A0B/Video", "skd://3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b/video/"])
+    func caseOnlyInTheUUID(identifier: String) async throws {
+        let service = FakeMediaService()
+        let (delegate, _) = try Self.delegate(service: service)
+        let request = FakeKeyRequest(identifier)
+        await delegate.handle(request)
+        #expect(request.failures == 1)
+        #expect(await service.calls.isEmpty)
+    }
+
     @Test("A CKC handed to AVFoundation is not a key accepted: nothing is reported until AVFoundation accepts each")
     func handOffIsNotAcceptance() async throws {
         let (delegate, outcomes) = try Self.delegate(service: FakeMediaService())
@@ -468,10 +513,28 @@ struct TDFContentKeyDelegateComponentTests {
         #expect(await outcomes.reported() == ["failed"])
     }
 
+    /// A repeated member: JSONSerialization reads the first list, the key service the last. The policy is refused before
+    /// its components are read.
+    @Test("A package whose policy repeats a member has no Policy ID and refuses every request without any request")
+    func repeatedPolicyMember() async throws {
+        let policy = "{\"arkavo:components\":[\(FairPlayComponentsTests.videoEntry)],\"arkavo:components\":[\(FairPlayComponentsTests.videoEntry),\(FairPlayComponentsTests.audioEntry)],\"uuid\":\"\(Self.uuid)\"}"
+        let service = FakeMediaService()
+        let (delegate, outcomes) = Self.delegate(manifest: try Self.manifest(policy: Data(policy.utf8)), service: service)
+        #expect(delegate.keyIdentifiers.isEmpty)
+
+        let requests = [Self.video, Self.audio, "skd://\(Self.uuid)"].map { FakeKeyRequest($0) }
+        for request in requests { await delegate.handle(request) }
+
+        for request in requests {
+            #expect(request.failures == 1 && request.contentIdentifiers.isEmpty)
+            #expect(request.errors.first as? FairPlayPolicy.Error == .duplicateKey("arkavo:components"))
+        }
+        #expect(await service.calls.isEmpty)
+        #expect(await outcomes.reported() == ["failed"])
+    }
+
     @Test("A package whose component list is malformed has no keys and refuses every request without any request",
           arguments: [
-              // A repeated member: JSONSerialization reads the first list, the key service the last.
-              "{\"arkavo:components\":[\(FairPlayComponentsTests.videoEntry)],\"arkavo:components\":[\(FairPlayComponentsTests.videoEntry),\(FairPlayComponentsTests.audioEntry)],\"uuid\":\"\(TDFContentKeyDelegateComponentTests.uuid)\"}",
               "{\"arkavo:components\":[],\"uuid\":\"\(TDFContentKeyDelegateComponentTests.uuid)\"}",
               "{\"arkavo:components\":[\(FairPlayComponentsTests.audioEntry)],\"uuid\":\"\(TDFContentKeyDelegateComponentTests.uuid)\"}",
           ])

@@ -479,25 +479,60 @@ struct KeyRequestContentIDTests {
             wrappedKey: "d2s=", algorithm: "AES-128-CBC", iv: "aXY=", tdfManifestJSON: raw)
     }
 
-    @Test("the archive manifest's policy uuid is the content id")
-    func policyUUID() {
+    private static func contentID(_ manifest: FairPlayManifest) throws -> String {
+        try TDFContentKeyDelegate<FairPlayManifest>.contentID(for: manifest)
+    }
+
+    @Test("the archive manifest's Policy ID is the content id")
+    func policyUUID() throws {
         let manifest = Self.manifest(policyJSON: #"{"uuid":"6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d","body":{}}"#)
-        #expect(TDFContentKeyDelegate<FairPlayManifest>.contentID(for: manifest) == "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
+        #expect(try Self.contentID(manifest) == "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
     }
 
-    @Test("the uuid is taken as written, as arks reads it")
-    func policyUUIDVerbatim() {
-        let manifest = Self.manifest(policyJSON: #"{"uuid":"Legacy-Asset-7","body":{}}"#)
-        #expect(TDFContentKeyDelegate<FairPlayManifest>.contentID(for: manifest) == "Legacy-Asset-7")
+    @Test("a Policy ID written in upper or mixed case is used lower case", arguments: [
+        "6A1D2C3B-4E5F-4A6B-8C7D-9E0F1A2B3C4D", "6a1d2c3b-4e5f-4a6b-8c7d-9E0F1A2B3C4D",
+    ])
+    func policyIDLowercased(uuid: String) throws {
+        let manifest = Self.manifest(policyJSON: #"{"uuid":"\#(uuid)","body":{}}"#)
+        #expect(try Self.contentID(manifest) == "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
     }
 
-    @Test("with no archive manifest, or no policy uuid in it, the asset id is used")
-    func fallsBackToAssetID() {
+    @Test("a policy uuid in any form but the hyphenated 8-4-4-4-12 one is no Policy ID", arguments: [
+        "Legacy-Asset-7", "6a1d2c3b4e5f4a6b8c7d9e0f1a2b3c4d", "{6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d}",
+        "urn:uuid:6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d", "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4g",
+        "6a1d2c3b-4e5f-4a6b-8c7d9e0f1a2b-3c4d", " 6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+    ])
+    func malformedPolicyID(uuid: String) {
+        let manifest = Self.manifest(policyJSON: #"{"uuid":"\#(uuid)","body":{}}"#)
+        #expect(throws: FairPlayPolicy.Error.invalidUUID(uuid)) { try Self.contentID(manifest) }
+    }
+
+    @Test("an archive manifest with no policy, or no uuid in it, has no Policy ID and no fallback")
+    func missingPolicyID() {
+        for policy in [nil, #"{"body":{}}"#, #"{"uuid":""}"#] {
+            #expect(throws: FairPlayPolicy.Error.missingUUID) { try Self.contentID(Self.manifest(policyJSON: policy)) }
+        }
+    }
+
+    @Test("with no archive manifest at all, the asset id is used")
+    func fallsBackToAssetID() throws {
         let bare = FairPlayManifest(
             assetID: "recording-1", kasURL: "k", wrappedKey: "w", algorithm: "a", iv: "i")
-        #expect(TDFContentKeyDelegate<FairPlayManifest>.contentID(for: bare) == "recording-1")
-        #expect(TDFContentKeyDelegate<FairPlayManifest>.contentID(for: Self.manifest(policyJSON: nil)) == "recording-1")
-        #expect(TDFContentKeyDelegate<FairPlayManifest>.contentID(for: Self.manifest(policyJSON: #"{"body":{}}"#)) == "recording-1")
-        #expect(TDFContentKeyDelegate<FairPlayManifest>.contentID(for: Self.manifest(policyJSON: #"{"uuid":""}"#)) == "recording-1")
+        #expect(try Self.contentID(bare) == "recording-1")
+    }
+
+    @Test("an archive with no Policy ID asks for no key and sends nothing, even for the key its playlist names",
+          arguments: ["Legacy-Asset-7", "6a1d2c3b4e5f4a6b8c7d9e0f1a2b3c4d"])
+    func noPolicyIDSendsNothing(uuid: String) async throws {
+        let manifest = Self.manifest(policyJSON: #"{"uuid":"\#(uuid)","body":{}}"#)
+        let http = FakeMediaService()
+        let delegate = TDFContentKeyDelegate(manifest: manifest, authToken: nil,
+                                             serverURL: URL(string: "https://platform.arkavo.net")!, http: http)
+        #expect(delegate.keyIdentifiers.isEmpty)
+        let request = FakeKeyRequest("skd://\(uuid)")
+        await delegate.handle(request)
+        #expect(await http.calls.isEmpty)
+        #expect(request.contentIdentifiers.isEmpty)
+        #expect(request.failures == 1)
     }
 }

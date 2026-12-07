@@ -14,15 +14,33 @@ struct FairPlayKeyTarget: Equatable, Sendable {
     /// The playlist's key URI.
     var uri: String { "skd://" + contentIdentifier }
 
+    /// Whether `identifier`, the key URI a playlist names, is this key's: `uri` exactly, or, when the uuid is a Policy
+    /// ID, with its uuid part in either case and the scheme and component exact (as arkavo-rs#198 compares the SPC).
+    func matches(_ identifier: String) -> Bool {
+        if identifier == uri { return true }
+        guard FairPlayPolicy.isUUIDShaped(policyUUID) else { return false }
+        let given = Array(identifier.utf8), expected = Array(uri.utf8)
+        let uuidPart = 6 ..< 42 // after "skd://"
+        guard given.count == expected.count else { return false }
+        return given.indices.allSatisfy { index in
+            let byte = given[index]
+            let folded = uuidPart.contains(index) && (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(byte)
+                ? byte + 0x20 : byte
+            return folded == expected[index]
+        }
+    }
+
     /// Every key the manifest's playlists ask for, in component order. There is one per entry of the policy's
     /// `arkavo:components`, or, without the list (or without an archive manifest), profile v1's one key. The uuid is the
-    /// policy's, or `assetID` when the manifest has none (`TDFContentKeyDelegate.contentID(for:)`).
+    /// archive manifest's Policy ID, or `assetID` when the caller gives no archive manifest
+    /// (`TDFContentKeyDelegate.contentID(for:)`).
     ///
-    /// Throws `FairPlayComponents.Error.malformedComponents` when the archive manifest has the list but not as the v2
-    /// list, or cannot be read unambiguously (`FairPlayComponents.componentIDs(ofManifestJSON:)`): such a package has no
-    /// keys, and is never played as profile v1.
+    /// Throws `FairPlayPolicy.Error.missingUUID` or `.invalidUUID` when the archive manifest has no Policy ID
+    /// (`FairPlayPolicy.policyID(ofManifestJSON:)`), and `FairPlayComponents.Error.malformedComponents` when it has the
+    /// list but not as the v2 list, or cannot be read unambiguously (`FairPlayComponents.componentIDs(ofManifestJSON:)`):
+    /// such a package has no keys, and is never played as profile v1.
     static func targets(for manifest: some FairPlayManifestProtocol) throws -> [FairPlayKeyTarget] {
-        let uuid = manifest.tdfManifestJSON.flatMap(FairPlayPolicy.uuid(ofManifestJSON:)) ?? manifest.assetID
+        let uuid = try manifest.tdfManifestJSON.map(FairPlayPolicy.policyID(ofManifestJSON:)) ?? manifest.assetID
         guard let json = manifest.tdfManifestJSON, let ids = try FairPlayComponents.componentIDs(ofManifestJSON: json)
         else {
             return [FairPlayKeyTarget(policyUUID: uuid, component: nil)]

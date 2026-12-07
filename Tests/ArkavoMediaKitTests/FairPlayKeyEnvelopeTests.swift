@@ -62,6 +62,9 @@ struct FairPlayKeyEnvelopeTests {
         let plaintext = try AES.GCM.open(AES.GCM.SealedBox(combined: package.payload), using: key)
         let envelope = try #require(JSONSerialization.jsonObject(with: plaintext) as? [String: Any])
         #expect(envelope["profile"] as? String == FairPlayKeyEnvelope.profile)
+        // The Policy ID is the item's one identifier: the asset id the license service requires is it too.
+        #expect(envelope["assetId"] as? String == "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
+        #expect(envelope["contentKeyId"] as? String == "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
         let tracks = try #require(envelope["tracks"] as? [[String: String]])
         #expect(tracks == [["id": "video", "key": mediaKey.base64EncodedString(), "iv": iv.base64EncodedString()]])
         let policyData = try #require(Data(base64Encoded: encodedPolicy))
@@ -91,7 +94,7 @@ struct FairPlayKeyEnvelopeTests {
         let package = try FairPlayKeyEnvelope.build(
             componentKeys: [.init(component: .video, key: Data(repeating: 1, count: 16)),
                             .init(component: .audio, key: Data(repeating: 2, count: 16))],
-            iv: Data(repeating: 3, count: 16), assetID: "asset", policyJSON: policy, mediaFiles: files,
+            iv: Data(repeating: 3, count: 16), policyJSON: policy, mediaFiles: files,
             kasURL: URL(string: "https://platform.arkavo.net")!, publicKey: kas.publicKey)
         let manifest = try #require(JSONSerialization.jsonObject(with: package.manifest) as? [String: Any])
         let info = try #require(manifest["encryptionInformation"] as? [String: Any])
@@ -138,7 +141,7 @@ struct FairPlayKeyEnvelopeTests {
         let movie = try await SyntheticMovie.make(in: directory, sound: .aac(tracks: 1))
         let service = FMP4RecordingProtectionService(kasURL: URL(string: "https://platform.arkavo.net")!,
                                                       kasPublicKeyPEM: kas.publicKeyPEM)
-        let archive = try await service.protectVideo(videoURL: movie, assetID: "test-asset", policyJSON: policy,
+        let archive = try await service.protectVideo(videoURL: movie, policyJSON: policy,
                                                      profile: .keyEnvelope, kasKeyID: "test-kas")
         let zip = try Archive(data: archive, accessMode: .read)
         var entries: [String: Data] = [:]
@@ -157,6 +160,15 @@ struct FairPlayKeyEnvelopeTests {
         try FairPlayKeyEnvelope.verifyInventory(manifestJSON: manifest, files: entries)
         #expect(try FairPlayComponents.componentIDs(ofManifestJSON: manifest) == ["video", "audio"])
         #expect(entries["audio-segment0.m4s"] != nil)
+        // The archive's encrypted payload names the Policy ID as its asset id.
+        let object = try #require(JSONSerialization.jsonObject(with: manifest) as? [String: Any])
+        let information = try #require(object["encryptionInformation"] as? [String: Any])
+        let wrappedKey = try #require((information["keyAccess"] as? [[String: Any]])?.first?["wrappedKey"] as? String)
+        let plaintext = try AES.GCM.open(AES.GCM.SealedBox(combined: payload),
+                                         using: SymmetricKey(data: try kas.unwrap(wrappedKey)))
+        let envelope = try #require(JSONSerialization.jsonObject(with: plaintext) as? [String: Any])
+        #expect(envelope["assetId"] as? String == "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
+        #expect(envelope["contentKeyId"] as? String == "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
         if let path = ProcessInfo.processInfo.environment["ARKAVO_ENVELOPE_FIXTURE_DIR"] {
             let output = URL(fileURLWithPath: path).appendingPathComponent("two-tracks", isDirectory: true)
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
@@ -337,7 +349,7 @@ struct FairPlayKeyEnvelopeTests {
                       iv: Data = Data(repeating: 8, count: 16), mediaFiles: [String: Data]? = nil,
                       policyJSON: Data? = nil) throws -> FairPlayKeyEnvelope.Package {
         try FairPlayKeyEnvelope.build(componentKeys: [.init(component: .video, key: mediaKey)], iv: iv,
-                                      assetID: "asset", policyJSON: policyJSON ?? policy, mediaFiles: mediaFiles ?? files,
+                                      policyJSON: policyJSON ?? policy, mediaFiles: mediaFiles ?? files,
                                       kasURL: URL(string: "https://platform.arkavo.net")!, publicKey: kas.publicKey, kasKeyID: "test-kas")
     }
 }

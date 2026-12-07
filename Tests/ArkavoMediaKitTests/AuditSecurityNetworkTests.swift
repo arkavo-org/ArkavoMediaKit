@@ -545,7 +545,6 @@ struct AuditSecurityNetworkTests {
         let pkg = try FairPlayKeyEnvelope.build(
             componentKeys: [.init(component: .video, key: Data(repeating: 1, count: 16))],
             iv: Data(repeating: 2, count: 16),
-            assetID: "a1",
             policyJSON: policy,
             mediaFiles: files,
             kasURL: URL(string: "https://platform.arkavo.net")!,

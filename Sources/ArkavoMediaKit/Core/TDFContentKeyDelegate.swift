@@ -253,8 +253,9 @@ public final class TDFContentKeyDelegate<Manifest: FairPlayManifestProtocol>: NS
         set { callbacks.withLock { $0.failed = newValue } }
     }
 
-    /// The `skd://` URIs this delegate answers, in component order; empty when the package's component list is
-    /// malformed.
+    /// The `skd://` URIs this delegate answers, in component order, with the Policy ID lower case (a playlist that names
+    /// one with its uuid in upper case is answered too); empty when the package has no Policy ID or its component list
+    /// is malformed.
     public var keyIdentifiers: [String] { ((try? targets.get()) ?? []).map(\.uri) }
 
     /// Initialize with TDF manifest and authentication
@@ -385,7 +386,7 @@ public final class TDFContentKeyDelegate<Manifest: FairPlayManifestProtocol>: NS
             await fail(request, error, renewal: renewal)
             return
         case let .success(targets):
-            guard let identifier = request.keyIdentifier, let found = targets.first(where: { $0.uri == identifier })
+            guard let identifier = request.keyIdentifier, let found = targets.first(where: { $0.matches(identifier) })
             else {
                 // Not a key this package's playlists ask for: refused without any request (ADR-0055 §7).
                 FairPlayDebug.log("❌ Refused a key request for a key this recording does not have", type: .error)
@@ -420,8 +421,11 @@ public final class TDFContentKeyDelegate<Manifest: FairPlayManifestProtocol>: NS
     /// `keyIdentifiers`, before any failure. A renewal's acceptance, or one for a key this package does not have,
     /// never counts.
     func keyRequestSucceeded(_ identifier: String?, renewal: Bool = false) async {
-        guard !renewal, let identifier else { return }
-        if await state.accept(identifier, expected: Set(keyIdentifiers)), let callback = onKeyDelivered {
+        // The playlist may name the key with its uuid in upper case; count it as the key it matched.
+        guard !renewal, let identifier,
+              let uri = ((try? targets.get()) ?? []).first(where: { $0.matches(identifier) })?.uri
+        else { return }
+        if await state.accept(uri, expected: Set(keyIdentifiers)), let callback = onKeyDelivered {
             DispatchQueue.main.async { callback() }
         }
     }
@@ -598,11 +602,11 @@ public final class TDFContentKeyDelegate<Manifest: FairPlayManifestProtocol>: NS
         return ckcData
     }
 
-    /// The SPC content id and the requests' `assetId`: the uuid of the policy
-    /// in the archive manifest when there is one, since arks matches the SPC
-    /// against the policy it is sent, else `manifest.assetID`.
-    static func contentID(for manifest: Manifest) -> String {
-        manifest.tdfManifestJSON.flatMap(FairPlayPolicy.uuid(ofManifestJSON:)) ?? manifest.assetID
+    /// The SPC content id and the requests' `assetId`: the archive manifest's Policy ID when there is an archive
+    /// manifest, since arks matches the SPC against the policy it is sent, else `manifest.assetID`. Throws when the
+    /// archive manifest has no Policy ID (`FairPlayPolicy.policyID(ofManifestJSON:)`).
+    static func contentID(for manifest: Manifest) throws -> String {
+        try manifest.tdfManifestJSON.map(FairPlayPolicy.policyID(ofManifestJSON:)) ?? manifest.assetID
     }
 
     /// The `tdfManifest` sent with a key request: the archive's own manifest

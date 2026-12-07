@@ -45,7 +45,7 @@ struct FMP4ProtectSoundTests {
         let kas = try TestKASKeyPair()
         let service = FMP4RecordingProtectionService(kasURL: Self.kasURL, kasPublicKeyPEM: kas.spkiPublicKeyPEM)
         let (archive, _) = try await StdoutCapture.capture {
-            try await service.protectVideo(videoURL: movie, assetID: "recording-with-sound", policyJSON: policyJSON)
+            try await service.protectVideo(videoURL: movie, policyJSON: policyJSON)
         }
         let files = try Self.entries(archive)
         let manifestData = try #require(files["manifest.json"])
@@ -239,7 +239,7 @@ struct FMP4ProtectSoundTests {
         let archive: Data
         if let kas = environment["ARKAVO_DUMP_KAS_URL"] {
             let service = FMP4RecordingProtectionService(kasURL: try #require(URL(string: kas)))
-            archive = try await service.protectVideo(videoURL: movie, assetID: "dump", policyJSON: policy)
+            archive = try await service.protectVideo(videoURL: movie, policyJSON: policy)
         } else {
             let protected = try await protect(movie: movie, policyJSON: policy)
             archive = protected.archive
@@ -304,7 +304,7 @@ struct FMP4ProtectSoundTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let protected = try await protect(.aac(tracks: 1), frames: 240, in: dir)
         let manifestData = try #require(protected.files["manifest.json"])
-        let uuid = try #require(FairPlayPolicy.uuid(ofManifestJSON: manifestData))
+        let uuid = try FairPlayPolicy.policyID(ofManifestJSON: manifestData)
         let manifest = try #require(JSONSerialization.jsonObject(with: manifestData) as? [String: Any])
         let method = try #require((manifest["encryptionInformation"] as? [String: Any])?["method"] as? [String: Any])
         let ivBase64 = try #require(method["iv"] as? String)

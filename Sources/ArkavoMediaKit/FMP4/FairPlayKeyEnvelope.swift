@@ -20,7 +20,7 @@ public enum FairPlayKeyEnvelope {
     static let mlkemWrappedKeySize = 1_638
 
     public enum Error: Swift.Error, Equatable {
-        case invalidInventory, reservedPolicyMember, oversizedPayload, invalidIV, invalidProfile, invalidAssetID
+        case invalidInventory, reservedPolicyMember, oversizedPayload, invalidIV, invalidProfile
         /// The manifest's `payload` is not a zip `reference` to an encrypted, usable payload entry
         /// (`isPayloadEntryName(_:)`).
         case invalidPayloadReference
@@ -126,13 +126,17 @@ public enum FairPlayKeyEnvelope {
     /// 32-byte envelope DEK, never a media key, wrapped to `publicKey`, the license service's ML-KEM-1024 envelope
     /// key. The KAO's `kid` is `kasKeyID`, or by default the key's own id (`FairPlayEnvelopeKey.keyID(for:)`).
     /// No plaintext is put in encryptedMetadata.
+    ///
+    /// The payload's `assetId` and `contentKeyId` are both the policy's `uuid`, the Policy ID: the one identifier of
+    /// the protected item (the TDF). The license service requires `contentKeyId` to be the policy uuid and `assetId`
+    /// to be present, non-empty and at most 1,024 bytes.
     public static func build(
-        componentKeys: [FairPlayComponentKey], iv: Data, assetID: String, policyJSON: Data,
+        componentKeys: [FairPlayComponentKey], iv: Data, policyJSON: Data,
         mediaFiles: [String: Data], kasURL: URL, publicKey: MLKEM1024.PublicKey, kasKeyID: String? = nil
     ) throws -> Package {
         let digests = mediaFiles.mapValues { Data(SHA256.hash(data: $0)).base64EncodedString() }
         return try build(
-            componentKeys: componentKeys, iv: iv, assetID: assetID, policyJSON: policyJSON,
+            componentKeys: componentKeys, iv: iv, policyJSON: policyJSON,
             mediaDigests: digests, kasURL: kasURL, publicKey: publicKey, kasKeyID: kasKeyID
         )
     }
@@ -140,11 +144,10 @@ public enum FairPlayKeyEnvelope {
     /// Streaming-friendly internal builder taking precomputed base64 SHA-256 digests so callers need not hold
     /// every media segment in RAM simultaneously.
     static func build(
-        componentKeys: [FairPlayComponentKey], iv: Data, assetID: String, policyJSON: Data,
+        componentKeys: [FairPlayComponentKey], iv: Data, policyJSON: Data,
         mediaDigests: [String: String], kasURL: URL, publicKey: MLKEM1024.PublicKey, kasKeyID: String? = nil
     ) throws -> Package {
         guard iv.count == 16 else { throw Error.invalidIV }
-        guard !assetID.isEmpty, assetID.utf8.count <= 1024 else { throw Error.invalidAssetID }
         guard !mediaDigests.isEmpty, mediaDigests.count <= maximumFiles,
               mediaDigests.keys.allSatisfy(FairPlayPackage.isServed),
               mediaDigests[FairPlayPackage.masterPlaylistName] != nil else { throw Error.invalidInventory }
@@ -153,7 +156,7 @@ public enum FairPlayKeyEnvelope {
         for name in ["arkavo:fpsProfile", "arkavo:media", "arkavo:mediaIVs"] {
             guard policy[name] == nil else { throw Error.reservedPolicyMember }
         }
-        let contentKeyID = try FairPlayPolicy.uuid(ofPolicyJSON: policyJSON)
+        let policyID = try FairPlayPolicy.uuid(ofPolicyJSON: policyJSON)
         let inventory = mediaDigests.keys.sorted().map { name in
             ["name": name, "sha256": mediaDigests[name]!]
         }
@@ -164,7 +167,7 @@ public enum FairPlayKeyEnvelope {
         })
         let encodedPolicy = try json(policy).base64EncodedString()
         let envelope: [String: Any] = [
-            "profile": profile, "assetId": assetID, "contentKeyId": contentKeyID,
+            "profile": profile, "assetId": policyID, "contentKeyId": policyID,
             "tracks": componentKeys.map {
                 ["id": $0.component.rawValue, "key": $0.key.base64EncodedString(), "iv": iv.base64EncodedString()]
             }, "files": inventory,

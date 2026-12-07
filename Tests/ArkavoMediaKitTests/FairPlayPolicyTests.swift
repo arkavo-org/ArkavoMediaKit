@@ -117,6 +117,51 @@ struct FairPlayPolicyTests {
         #expect(try FairPlayPolicy.uuid(ofPolicyJSON: Data(siblings.utf8)) == a)
     }
 
+    @Test("uuid(ofPolicyJSON:) refuses any other spelling of uuid at the top, alone or beside it")
+    func policyUUIDRefusesCaseVariants() throws {
+        let a = "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b", b = "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+        for variant in ["UUID", "Uuid", "uUiD", "UUId"] {
+            #expect(throws: FairPlayPolicy.Error.duplicateKey(variant)) {
+                try FairPlayPolicy.uuid(ofPolicyJSON: Data(#"{"uuid":"\#(a)","\#(variant)":"\#(b)","body":{}}"#.utf8))
+            }
+            #expect(throws: FairPlayPolicy.Error.duplicateKey(variant)) {
+                try FairPlayPolicy.uuid(ofPolicyJSON: Data(#"{"\#(variant)":"\#(b)","uuid":"\#(a)","body":{}}"#.utf8))
+            }
+            #expect(throws: FairPlayPolicy.Error.duplicateKey(variant)) {
+                try FairPlayPolicy.uuid(ofPolicyJSON: Data(#"{"\#(variant)":"\#(b)","body":{}}"#.utf8))
+            }
+        }
+        // Below the top, and names that only resemble it, are not the Policy ID.
+        let nested = #"{"uuid":"\#(a)","body":{"UUID":"x","dataAttributes":[{"Uuid":1}]},"uuids":[],"uid":0}"#
+        #expect(try FairPlayPolicy.uuid(ofPolicyJSON: Data(nested.utf8)) == a)
+    }
+
+    @Test("policyID(ofPolicyBase64:) reads only a policy every reader reads the same way")
+    func policyIDRefusesAmbiguousPolicies() throws {
+        let a = "3f1c9e2a-7b4d-4e8f-9a21-5c6d7e8f9a0b", b = "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+        func read(_ policy: String) throws -> String {
+            try FairPlayPolicy.policyID(ofPolicyBase64: Data(policy.utf8).base64EncodedString())
+        }
+        #expect(try read(#"{"uuid":"\#(a.uppercased())","body":{}}"#) == a)
+        #expect(throws: FairPlayPolicy.Error.duplicateKey("uuid")) { try read(#"{"uuid":"\#(a)","uuid":"\#(b)"}"#) }
+        #expect(throws: FairPlayPolicy.Error.duplicateKey("dissem")) {
+            try read(#"{"uuid":"\#(a)","body":{"dissem":[],"dissem":["x"]}}"#)
+        }
+        #expect(throws: FairPlayPolicy.Error.duplicateKey("UUID")) { try read(#"{"uuid":"\#(a)","UUID":"\#(b)"}"#) }
+        #expect(throws: FairPlayPolicy.Error.duplicateKey("UUID")) { try read(#"{"UUID":"\#(b)","uuid":"\#(a)"}"#) }
+        #expect(throws: FairPlayPolicy.Error.notJSONObject) { try read(#"["\#(a)"]"#) }
+        #expect(throws: FairPlayPolicy.Error.notJSONObject) { try read(#""\#(a)""#) }
+        #expect(throws: FairPlayPolicy.Error.unsupportedJSON("trailing comma")) { try read(#"{"uuid":"\#(a)",}"#) }
+        #expect(throws: FairPlayPolicy.Error.missingUUID) {
+            try FairPlayPolicy.policyID(ofPolicyBase64: "%%%")
+        }
+        // The manifest path reads the policy the same way.
+        let manifest = #"{"encryptionInformation":{"policy":"\#(Data(#"{"uuid":"\#(a)","uuid":"\#(b)"}"#.utf8).base64EncodedString())"}}"#
+        #expect(throws: FairPlayPolicy.Error.duplicateKey("uuid")) {
+            try FairPlayPolicy.policyID(ofManifestJSON: Data(manifest.utf8))
+        }
+    }
+
     @Test("uuid(ofPolicyJSON:) rejects missing, non-UUID and non-object policies")
     func policyUUIDRejectsMissingOrInvalid() {
         #expect(throws: FairPlayPolicy.Error.missingUUID) {

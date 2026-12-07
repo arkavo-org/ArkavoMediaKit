@@ -41,9 +41,10 @@ public actor HLSTDFPackager {
     ///   - assetID: Unique asset identifier
     ///   - policyJSON: Optional caller-supplied TDF policy (data attributes) as
     ///     raw JSON bytes embedded as `encryptionInformation.policy` (base64).
-    ///     Its `uuid` must be a UUID string: the opentdf-platform KAS parses it
-    ///     as `uuid.UUID` and rejects every key-access object with "bad request"
-    ///     otherwise. When `nil`, a minimal placeholder policy
+    ///     Its `uuid` is the Policy ID and must be a lower-case canonical UUID
+    ///     (`FairPlayPolicy.uuid(ofPolicyJSON:)`, checked before any work): the
+    ///     opentdf-platform KAS rejects every key-access object of any other
+    ///     form with "bad request". When `nil`, a minimal placeholder policy
     ///     `{"uuid":"<generated UUID>","body":{}}` is embedded; the uuid is
     ///     freshly generated (lowercase, as the Go side emits) and is NOT the
     ///     asset id, which lives in `meta.hls.assetId`. In both cases the
@@ -59,6 +60,9 @@ public actor HLSTDFPackager {
         assetID: String,
         policyJSON: Data? = nil
     ) async throws -> Data {
+        // The Policy ID is written lower case and in the canonical form only, before any key is made.
+        if let policyJSON { _ = try FairPlayPolicy.uuid(ofPolicyJSON: policyJSON) }
+
         // Generate symmetric key for all segments (shared DEK)
         let symmetricKey = try TDFCrypto.generateSymmetricKey(size: keySize)
 

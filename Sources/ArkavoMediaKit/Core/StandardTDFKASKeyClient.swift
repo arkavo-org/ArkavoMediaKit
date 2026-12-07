@@ -104,7 +104,13 @@ public struct StandardTDFKASKeyClient: Sendable {
     ///
     /// The KAS is taken from the first key-access object's `url`, validated against
     /// SSRF/scheme rules and `allowedKASOrigins` before any network request.
+    /// Before that, the policy's `uuid` must be a Policy ID in either case
+    /// (`FairPlayPolicy.policyID(ofPolicyBase64:)`): otherwise this throws
+    /// `FairPlayPolicy.Error.missingUUID` or `.invalidUUID` and sends nothing.
+    /// The policy is sent as written, whatever the uuid's case: its binding is
+    /// over those bytes.
     public func unwrapKey(manifest: TDFManifest, authToken: String) async throws -> SymmetricKey {
+        _ = try FairPlayPolicy.policyID(ofPolicyBase64: manifest.encryptionInformation.policy)
         guard let keyAccess = manifest.encryptionInformation.keyAccess.first else {
             throw StandardTDFKASKeyClientError.missingWrappedKey
         }
