@@ -83,18 +83,43 @@ public struct StandardTDFKASKeyClient: Sendable {
             throw StandardTDFKASKeyClientError.missingPolicyData
         }
 
-        // The rewrap request carries only `policy` and the key-access object
-        // (type, url, protocol, wrappedKey, policyBinding, ...); the payload
-        // descriptor and the KAO `schemaVersion` the builder fills in never
-        // reach the KAS, so the builder is equivalent to hand-assembling.
-        let tdfManifest = OpenTDFKit.TDFManifestBuilder().buildStandardManifest(
-            wrappedKey: manifest.wrappedKey,
-            kasURL: manifest.kasURL,
-            policy: policy,
-            iv: manifest.segmentIVs.first ?? "",
-            mimeType: "application/x-mpegURL",
-            policyBinding: TDFPolicyBinding(alg: policyBindingAlg, hash: policyBindingHash),
-            algorithm: manifest.algorithm
+        // Assembled by hand, not with `TDFManifestBuilder`: from OpenTDFKit 7.0.0 the
+        // builder holds its policy to the writer's rules (a lower-case Policy ID), and
+        // this is a reader, which takes either case and sends the policy as written.
+        // The Policy ID is checked by the `TDFManifest` overload below. The fields are
+        // the ones the builder sets; only `policy` and the key-access object reach the KAS.
+        let tdfManifest = TDFManifest(
+            schemaVersion: TDFEncryptionConfiguration.specVersion,
+            payload: TDFPayloadDescriptor(
+                type: .reference,
+                url: TDFArchiveEntryNames.payload,
+                protocolValue: .zip,
+                isEncrypted: true,
+                mimeType: "application/x-mpegURL"
+            ),
+            encryptionInformation: TDFEncryptionInformation(
+                type: .split,
+                keyAccess: [TDFKeyAccessObject(
+                    type: .wrapped,
+                    url: manifest.kasURL.absoluteString,
+                    protocolValue: .kas,
+                    wrappedKey: manifest.wrappedKey,
+                    policyBinding: TDFPolicyBinding(alg: policyBindingAlg, hash: policyBindingHash),
+                    encryptedMetadata: nil,
+                    kid: nil,
+                    sid: nil,
+                    schemaVersion: "1.0",
+                    ephemeralPublicKey: nil
+                )],
+                method: TDFMethodDescriptor(
+                    algorithm: manifest.algorithm,
+                    iv: manifest.segmentIVs.first ?? "",
+                    isStreamable: true
+                ),
+                integrityInformation: nil,
+                policy: policy
+            ),
+            assertions: nil
         )
 
         return try await unwrapKey(manifest: tdfManifest, authToken: authToken)

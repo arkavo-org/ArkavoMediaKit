@@ -77,11 +77,11 @@ private final class AuditStubURLProtocol: URLProtocol {
 
 @Suite("Audit: SSRF, Origin Allowlist, Redirects & Path Traversal")
 struct AuditSecurityNetworkTests {
-    private static func makeManifest(kasURL: String) -> TDFManifest {
-        let policyJSON = Data(#"{"uuid":"11111111-2222-3333-4444-555555555555","body":{}}"#.utf8)
+    private static func makeManifest(kasURL: String) throws -> TDFManifest {
+        let policyJSON = Data(#"{"uuid":"11111111-2222-3333-4444-555555555555","body":{"dataAttributes":[],"dissem":[]}}"#.utf8)
         let dek = SymmetricKey(size: .bits128)
         let binding = TDFCrypto.policyBinding(policy: policyJSON, symmetricKey: dek)
-        return OpenTDFKit.TDFManifestBuilder().buildStandardManifest(
+        return try OpenTDFKit.TDFManifestBuilder().buildStandardManifest(
             wrappedKey: Data(repeating: 0xAA, count: 256).base64EncodedString(),
             kasURL: URL(string: kasURL)!,
             policy: policyJSON.base64EncodedString(),
@@ -103,7 +103,7 @@ struct AuditSecurityNetworkTests {
 
         // 1. Default client (no allowlist) fails closed before contacting any public host
         let defaultClient = StandardTDFKASKeyClient(urlSession: AuditStubURLProtocol.session())
-        let manifest = Self.makeManifest(kasURL: "https://\(host)/kas")
+        let manifest = try Self.makeManifest(kasURL: "https://\(host)/kas")
         await #expect(throws: StandardTDFKASKeyClientError.untrustedKASOrigin("https://\(host)/kas")) {
             _ = try await defaultClient.unwrapKey(manifest: manifest, authToken: "secret-oauth-bearer")
         }
@@ -131,7 +131,7 @@ struct AuditSecurityNetworkTests {
             "https://192.168.1.1/kas",
         ]
         for url in hostileURLs {
-            let manifest = Self.makeManifest(kasURL: url)
+            let manifest = try Self.makeManifest(kasURL: url)
             await #expect(throws: KASDiscoveryError.self) {
                 _ = try await client.unwrapKey(manifest: manifest, authToken: "secret-token")
             }
@@ -196,7 +196,7 @@ struct AuditSecurityNetworkTests {
             urlSession: AuditStubURLProtocol.session(),
             allowedKASOrigins: ["https://\(host)"]
         )
-        let manifest = Self.makeManifest(kasURL: "https://\(host)/kas")
+        let manifest = try Self.makeManifest(kasURL: "https://\(host)/kas")
         await #expect(throws: (any Error).self) {
             _ = try await client.unwrapKey(manifest: manifest, authToken: "bearer-123")
         }
@@ -215,10 +215,10 @@ struct AuditSecurityNetworkTests {
             authTokenProvider: { "secret-bearer" }
         )
 
-        let policyJSON = Data(#"{"uuid":"11111111-2222-3333-4444-555555555555","body":{}}"#.utf8)
+        let policyJSON = Data(#"{"uuid":"11111111-2222-3333-4444-555555555555","body":{"dataAttributes":[],"dissem":[]}}"#.utf8)
         let dek = try TDFCrypto.generateSymmetricKey(size: .bits128)
         let wrapped = try TDFCrypto.wrapSymmetricKeyWithRSA(publicKeyPEM: kas.publicKeyPEM, symmetricKey: dek)
-        let manifest = OpenTDFKit.TDFManifestBuilder().buildStandardManifest(
+        let manifest = try OpenTDFKit.TDFManifestBuilder().buildStandardManifest(
             wrappedKey: wrapped,
             kasURL: attackerURL,
             policy: policyJSON.base64EncodedString(),
@@ -690,7 +690,7 @@ struct AuditSecurityNetworkTests {
 
         // 4. StandardTDFKASKeyClient rejects oversized well-known Content-Length and falls back to Connect route
         let kasClient = StandardTDFKASKeyClient(urlSession: session, allowedKASOrigins: ["https://\(host)"])
-        let kasManifest = Self.makeManifest(kasURL: "https://\(host)/kas")
+        let kasManifest = try Self.makeManifest(kasURL: "https://\(host)/kas")
         await #expect(throws: (any Error).self) {
             _ = try await kasClient.unwrapKey(manifest: kasManifest, authToken: "tok")
         }

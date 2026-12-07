@@ -257,7 +257,7 @@ private enum Fixture {
     /// A standard TDF archive (`0.manifest.json` + `0.payload`) whose manifest
     /// points at the fake KAS.
     static func tdfArchive() throws -> Data {
-        let manifest = OpenTDFKit.TDFManifestBuilder().buildStandardManifest(
+        let manifest = try OpenTDFKit.TDFManifestBuilder().buildStandardManifest(
             wrappedKey: wrappedKey,
             kasURL: kasURL,
             policy: policyBase64,

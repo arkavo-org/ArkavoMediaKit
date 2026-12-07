@@ -1,13 +1,13 @@
 {
-  "originHash" : "a6ac91c01916dc2555ac747c5f03eb9271f958483374a6e44663502508a93c42",
+  "originHash" : "83a5060f94e7a8cdc6ec1218a8564b8ebdf2a690fdcc14a04d2015176a53f0f0",
   "pins" : [
     {
       "identity" : "opentdfkit",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/arkavo-org/OpenTDFKit",
       "state" : {
-        "revision" : "cc3fc466573a6cec2f44ba34018b668cc735bed2",
-        "version" : "6.0.0"
+        "revision" : "65a454c3eda199d7aab85644f421e025f1e60825",
+        "version" : "7.0.0"
       }
     },
     {
