@@ -513,10 +513,28 @@ struct TDFContentKeyDelegateComponentTests {
         #expect(await outcomes.reported() == ["failed"])
     }
 
+    /// A repeated member: JSONSerialization reads the first list, the key service the last. The policy is refused before
+    /// its components are read.
+    @Test("A package whose policy repeats a member has no Policy ID and refuses every request without any request")
+    func repeatedPolicyMember() async throws {
+        let policy = "{\"arkavo:components\":[\(FairPlayComponentsTests.videoEntry)],\"arkavo:components\":[\(FairPlayComponentsTests.videoEntry),\(FairPlayComponentsTests.audioEntry)],\"uuid\":\"\(Self.uuid)\"}"
+        let service = FakeMediaService()
+        let (delegate, outcomes) = Self.delegate(manifest: try Self.manifest(policy: Data(policy.utf8)), service: service)
+        #expect(delegate.keyIdentifiers.isEmpty)
+
+        let requests = [Self.video, Self.audio, "skd://\(Self.uuid)"].map { FakeKeyRequest($0) }
+        for request in requests { await delegate.handle(request) }
+
+        for request in requests {
+            #expect(request.failures == 1 && request.contentIdentifiers.isEmpty)
+            #expect(request.errors.first as? FairPlayPolicy.Error == .duplicateKey("arkavo:components"))
+        }
+        #expect(await service.calls.isEmpty)
+        #expect(await outcomes.reported() == ["failed"])
+    }
+
     @Test("A package whose component list is malformed has no keys and refuses every request without any request",
           arguments: [
-              // A repeated member: JSONSerialization reads the first list, the key service the last.
-              "{\"arkavo:components\":[\(FairPlayComponentsTests.videoEntry)],\"arkavo:components\":[\(FairPlayComponentsTests.videoEntry),\(FairPlayComponentsTests.audioEntry)],\"uuid\":\"\(TDFContentKeyDelegateComponentTests.uuid)\"}",
               "{\"arkavo:components\":[],\"uuid\":\"\(TDFContentKeyDelegateComponentTests.uuid)\"}",
               "{\"arkavo:components\":[\(FairPlayComponentsTests.audioEntry)],\"uuid\":\"\(TDFContentKeyDelegateComponentTests.uuid)\"}",
           ])

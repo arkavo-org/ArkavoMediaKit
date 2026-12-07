@@ -48,16 +48,7 @@ public enum FairPlayPolicy {
     /// duplicate keys (serde keeps the last, JSONSerialization the first),
     /// trailing commas, non-finite numbers, deep nesting.
     public static func uuid(ofPolicyJSON json: Data) throws -> String {
-        guard isPlainUTF8Object(json),
-              let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any]
-        else {
-            throw Error.notJSONObject
-        }
-        // JSONSerialization reads -1e400 as -inf; serde refuses it.
-        guard JSONSerialization.isValidJSONObject(object) else {
-            throw Error.unsupportedJSON("non-finite number")
-        }
-        try checkStructure(of: json)
+        let object = try unambiguousPolicy(json)
         guard let raw = object["uuid"] as? String, !raw.isEmpty else {
             throw Error.missingUUID
         }
@@ -82,17 +73,44 @@ public enum FairPlayPolicy {
     /// lowercases it before any use, as the node, the license service (arkavo-rs#198) and the viewer read it; a writer
     /// emits lowercase only (`uuid(ofPolicyJSON:)`).
     ///
-    /// Throws `missingUUID` when the policy is unreadable or has no `uuid`, and `invalidUUID` when the `uuid` is in any
-    /// other form (a name, 32 bare hex digits, `{braced}`, `urn:uuid:`): such an item has no Policy ID, so no key is
-    /// asked for. Unlike `uuid(ofPolicyJSON:)` this judges only the `uuid` of an item already made: use it to read a
+    /// Throws `missingUUID` when the policy is not base64 or has no `uuid`; `invalidUUID` when the `uuid` is in any
+    /// other form (a name, 32 bare hex digits, `{braced}`, `urn:uuid:`); and, for a policy that readers could read
+    /// differently (`unambiguousPolicy(_:)`), `notJSONObject`, `unsupportedJSON` or `duplicateKey`. Such an item has no
+    /// Policy ID, so no key is asked for. Unlike `uuid(ofPolicyJSON:)` this judges only the `uuid` of an item already made: use it to read a
     /// package's Policy ID, and `uuid(ofPolicyJSON:)` to check a policy before writing one.
     public static func policyID(ofPolicyBase64 base64: String) throws -> String {
-        guard let policyData = Data(base64Encoded: base64),
-              let policy = try? JSONSerialization.jsonObject(with: policyData) as? [String: Any],
-              let uuid = policy["uuid"] as? String, !uuid.isEmpty
-        else { throw Error.missingUUID }
+        guard let policyData = Data(base64Encoded: base64) else { throw Error.missingUUID }
+        let policy = try unambiguousPolicy(policyData)
+        guard let uuid = policy["uuid"] as? String, !uuid.isEmpty else { throw Error.missingUUID }
         guard isUUIDShaped(uuid) else { throw Error.invalidUUID(uuid) }
         return uuid.lowercased()
+    }
+
+    /// A policy every reader reads the same way, as one JSON object: refused, as by `uuid(ofPolicyJSON:)`, unless it is
+    /// BOM-less UTF-8 holding one object with finite numbers, no member name repeated in any object, no trailing comma,
+    /// nesting of at most 64, and no member that a reader matching names without regard to case could take for another
+    /// (`readsAsAnotherMember`).
+    ///
+    /// - Throws: `notJSONObject`, `unsupportedJSON` or `duplicateKey`.
+    static func unambiguousPolicy(_ json: Data) throws -> [String: Any] {
+        guard isPlainUTF8Object(json),
+              let object = try? JSONSerialization.jsonObject(with: json) as? [String: Any]
+        else {
+            throw Error.notJSONObject
+        }
+        // JSONSerialization reads -1e400 as -inf; serde refuses it.
+        guard JSONSerialization.isValidJSONObject(object) else {
+            throw Error.unsupportedJSON("non-finite number")
+        }
+        try checkStructure(of: json, isPolicy: true)
+        return object
+    }
+
+    /// Whether `key`, a member name of a policy object at `depth` (1 for the policy itself), could be read as another
+    /// member by a reader that matches names without regard to case: any spelling of `uuid` at the top but `uuid`.
+    static func readsAsAnotherMember(_ key: [UInt8], depth: Int) -> Bool {
+        guard depth == 1, key.count == 4, key != Array("uuid".utf8) else { return false }
+        return key.map { (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains($0) ? $0 | 0x20 : $0 } == Array("uuid".utf8)
     }
 
     /// Whether `value` is written as a Policy ID: 36 bytes, `-` at offsets 8, 13, 18 and 23 and a hex digit of either
@@ -121,7 +139,8 @@ public enum FairPlayPolicy {
     /// `"uuid"` is `uuid`, and compared by code units as serde does), a
     /// trailing comma (JSONSerialization allows one), nesting deeper than 64.
     /// Call it only on bytes JSONSerialization has parsed: it does not check that a string is terminated.
-    static func checkStructure(of json: Data) throws {
+    /// For a policy (`isPolicy`) it also refuses a member name `readsAsAnotherMember`.
+    static func checkStructure(of json: Data, isPolicy: Bool = false) throws {
         enum Container { case object(Set<[UInt8]>), array }
         let bytes = [UInt8](json)
         var stack: [Container] = []
@@ -152,7 +171,9 @@ public enum FairPlayPolicy {
                 if expectingKey, case var .object(keys) = stack.last {
                     let token = Data(bytes[index ... end])
                     let key = (try? JSONSerialization.jsonObject(with: token, options: .fragmentsAllowed)) as? String ?? ""
-                    guard keys.insert(Array(key.utf8)).inserted else { throw Error.duplicateKey(key) }
+                    guard keys.insert(Array(key.utf8)).inserted,
+                          !(isPolicy && readsAsAnotherMember(Array(key.utf8), depth: stack.count))
+                    else { throw Error.duplicateKey(key) }
                     stack[stack.count - 1] = .object(keys)
                 }
                 expectingKey = false
