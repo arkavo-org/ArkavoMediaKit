@@ -10,3 +10,6 @@ xcuserdata/
 Package.pins
 *.xcscmblueprint
 *.xccheckout
+
+# Python bytecode from the gate tests
+__pycache__/
