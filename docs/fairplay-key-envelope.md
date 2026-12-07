@@ -60,14 +60,17 @@ Decrypted payload shape:
 ```json
 {
   "profile": "urn:arkavo:fairplay:key-envelope:1",
-  "assetId": "<nonempty recording id, at most 1024 UTF8 bytes>",
+  "assetId": "<policy uuid>",
   "contentKeyId": "<policy uuid>",
   "tracks": [{"id": "video", "key": "<base64 16 bytes>", "iv": "<base64 16 bytes>"}],
   "files": [{"name": "master.m3u8", "sha256": "<base64 SHA256>"}]
 }
 ```
 
-`files` equals the policy inventory. Tracks follow the component list (video,
+Since 0.7.0 `assetId` is the policy uuid, the Policy ID, which is the protected
+item's one identifier. The license service requires it to be present, non-empty and
+at most 1,024 UTF-8 bytes; packages from earlier releases carry the caller's
+recording id there, which nothing reads. `files` equals the policy inventory. Tracks follow the component list (video,
 then optional audio), and their IVs equal `arkavo:mediaIVs`. The KSM verifies the
 policy binding, root and segment integrity, decrypts the payload, verifies all
 cross-bindings and per-component key bindings, then issues a CKC for the selected

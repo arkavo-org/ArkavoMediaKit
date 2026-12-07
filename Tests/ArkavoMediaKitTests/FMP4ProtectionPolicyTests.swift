@@ -32,7 +32,7 @@ struct FMP4ProtectionPolicyTests {
         let movie = try await SyntheticMovie.make(in: dir, sound: sound)
         let service = FMP4RecordingProtectionService(kasURL: Self.kasURL, kasPublicKeyPEM: kas.spkiPublicKeyPEM)
         let (archive, output) = try await StdoutCapture.capture {
-            try await service.protectVideo(videoURL: movie, assetID: "recording-asset-1", policyJSON: policyJSON)
+            try await service.protectVideo(videoURL: movie, policyJSON: policyJSON)
         }
         return (try entries(archive), kas, output)
     }
@@ -64,13 +64,12 @@ struct FMP4ProtectionPolicyTests {
         let playlistData = try #require(files["video.m3u8"])
         let playlist = String(decoding: playlistData, as: UTF8.self)
         #expect(playlist.contains(#"URI="skd://6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d/video""#))
-        #expect(!playlist.contains("skd://recording-asset-1"))
-        // fMP4 metadata still names the recording's asset id, and names the master playlist.
+        // fMP4 metadata names the Policy ID as the asset id, and names the master playlist.
         let metaBase64 = try #require(kao["encryptedMetadata"] as? String)
         let metaData = try #require(Data(base64Encoded: metaBase64))
         let meta = try #require(JSONSerialization.jsonObject(with: metaData) as? [String: Any])
         #expect(meta["type"] as? String == "fmp4-fairplay")
-        #expect(meta["assetId"] as? String == "recording-asset-1")
+        #expect(meta["assetId"] as? String == "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
         #expect(meta["playlistFilename"] as? String == "master.m3u8")
         #expect(meta["initFilename"] == nil)
         // The segment list is in the playlists; in the KAO it only grew every key request.
@@ -80,7 +79,7 @@ struct FMP4ProtectionPolicyTests {
         let manifestData = try #require(files["manifest.json"])
         let manifest = try #require(JSONSerialization.jsonObject(with: manifestData) as? [String: Any])
         let topMeta = try #require(manifest["meta"] as? [String: Any])
-        #expect(topMeta["assetId"] as? String == "recording-asset-1")
+        #expect(topMeta["assetId"] as? String == "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
         #expect(topMeta["contentKeyId"] as? String == "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d")
     }
 
@@ -94,6 +93,9 @@ struct FMP4ProtectionPolicyTests {
         let playlistData = try #require(files["video.m3u8"])
         let playlist = String(decoding: playlistData, as: UTF8.self)
         #expect(playlist.contains("URI=\"skd://\(uuid)/video\""))
+        let manifestData = try #require(files["manifest.json"])
+        let manifest = try #require(JSONSerialization.jsonObject(with: manifestData) as? [String: Any])
+        #expect((manifest["meta"] as? [String: Any])?["assetId"] as? String == uuid)
     }
 
     /// The PEM is not a key: parsing it before the policy check would throw
@@ -103,7 +105,7 @@ struct FMP4ProtectionPolicyTests {
         let service = FMP4RecordingProtectionService(kasURL: Self.kasURL, kasPublicKeyPEM: "not a key")
         await #expect(throws: FairPlayPolicy.Error.missingUUID) {
             _ = try await service.protectVideo(
-                videoURL: URL(fileURLWithPath: "/nonexistent.mov"), assetID: "a",
+                videoURL: URL(fileURLWithPath: "/nonexistent.mov"),
                 policyJSON: Data(#"{"body":{}}"#.utf8))
         }
     }
@@ -114,7 +116,7 @@ struct FMP4ProtectionPolicyTests {
         let service = FMP4RecordingProtectionService(kasURL: Self.kasURL, kasPublicKeyPEM: "not a key")
         await #expect(throws: FairPlayComponents.Error.componentsPresent) {
             _ = try await service.protectVideo(
-                videoURL: URL(fileURLWithPath: "/nonexistent.mov"), assetID: "a",
+                videoURL: URL(fileURLWithPath: "/nonexistent.mov"),
                 policyJSON: Data(#"{"arkavo:components":[],"body":{},"uuid":"6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d"}"#.utf8))
         }
     }
@@ -134,7 +136,7 @@ struct FMP4ProtectionPolicyTests {
         let service = FMP4RecordingProtectionService(
             kasURL: Self.kasURL, kasPublicKeyPEM: try TestKASKeyPair().spkiPublicKeyPEM)
         let error = await #expect(throws: FMP4ProtectionError.self) {
-            _ = try await service.protectVideo(videoURL: movie, assetID: "a", policyJSON: Data(Self.tierPolicy.utf8))
+            _ = try await service.protectVideo(videoURL: movie, policyJSON: Data(Self.tierPolicy.utf8))
         }
         guard case .readFailed = error else {
             Issue.record("expected readFailed, got \(String(describing: error))")
@@ -154,7 +156,7 @@ struct FMP4ProtectionPolicyTests {
         let movie = try await SyntheticMovie.make(in: dir, frameTimes: times)
         let service = FMP4RecordingProtectionService(
             kasURL: Self.kasURL, kasPublicKeyPEM: try TestKASKeyPair().spkiPublicKeyPEM)
-        _ = try await service.protectVideo(videoURL: movie, assetID: "a", policyJSON: Data(Self.tierPolicy.utf8))
+        _ = try await service.protectVideo(videoURL: movie, policyJSON: Data(Self.tierPolicy.utf8))
     }
 
     /// A paused recording holds one frame for the pause. When a truncated read
@@ -177,7 +179,7 @@ struct FMP4ProtectionPolicyTests {
             kasURL: Self.kasURL, kasPublicKeyPEM: try TestKASKeyPair().spkiPublicKeyPEM)
         for attempt in 1 ... 4 {
             let error = await #expect(throws: FMP4ProtectionError.self, "attempt \(attempt)") {
-                _ = try await service.protectVideo(videoURL: movie, assetID: "a", policyJSON: Data(Self.tierPolicy.utf8))
+                _ = try await service.protectVideo(videoURL: movie, policyJSON: Data(Self.tierPolicy.utf8))
             }
             guard case .readFailed = error else {
                 Issue.record("attempt \(attempt): expected readFailed, got \(String(describing: error))")

@@ -53,9 +53,12 @@ public actor FMP4RecordingProtectionService {
     /// `video`, and `audio` when the source has sound. Each has its own content key, wrapped to the KAS in its own key
     /// access object. The policy gains `arkavo:components`, which ties each key to its component.
     ///
+    /// The policy's `uuid`, the Policy ID, is the one identifier of the protected item: the key URIs
+    /// `skd://<uuid>/<id>` and every asset id the archive records (the key envelope's `assetId`, the legacy profile's
+    /// `meta.assetId`) are it. Protecting the same video again with a fresh policy makes a new item.
+    ///
     /// - Parameters:
     ///   - videoURL: URL to the source video file
-    ///   - assetID: Unique asset identifier, recorded in the fMP4 metadata and `meta`
     ///   - policyJSON: TDF policy JSON (`{"uuid", "body": {"dataAttributes", "dissem"}}`), without
     ///     `arkavo:components`, which the packager adds.
     ///     - BOM-less UTF-8 without duplicate keys.
@@ -77,7 +80,6 @@ public actor FMP4RecordingProtectionService {
     ///   given as `kasPublicKeyPEM`.
     public func protectVideo(
         videoURL: URL,
-        assetID: String,
         policyJSON: Data? = nil,
         profile: PackagingProfile = .legacyV2,
         kasKeyID: String? = nil
@@ -383,7 +385,7 @@ public actor FMP4RecordingProtectionService {
                 ($0, try Self.sha256Base64(ofFileAt: tempDir.appendingPathComponent($0)))
             })
             let envelope = try FairPlayKeyEnvelope.build(
-                componentKeys: componentKeys, iv: constantIV, assetID: assetID, policyJSON: policy,
+                componentKeys: componentKeys, iv: constantIV, policyJSON: policy,
                 mediaDigests: mediaDigests, kasURL: kasURL, publicKey: envelopeKey, kasKeyID: kid)
             enhancedManifestData = envelope.manifest
             try envelope.payload.write(to: tempDir.appendingPathComponent(FairPlayKeyEnvelope.payloadName))
@@ -392,8 +394,8 @@ public actor FMP4RecordingProtectionService {
             let manifest = try manifestBuilder.buildManifest(
                 componentKeys: componentKeys, iv: constantIV, policyJSON: policy, publicKey: kasKey)
             enhancedManifestData = try addFMP4Metadata(
-                to: manifestBuilder.serializeManifest(manifest), assetID: assetID,
-                contentKeyID: contentKeyID, playlistFilename: FairPlayPackage.masterPlaylistName)
+                to: manifestBuilder.serializeManifest(manifest), policyID: contentKeyID,
+                playlistFilename: FairPlayPackage.masterPlaylistName)
         }
         let archive = try Self.createTDFArchive(tempDir: tempDir, manifestData: enhancedManifestData,
                                                 entryNames: entryNames)
@@ -1156,11 +1158,11 @@ public actor FMP4RecordingProtectionService {
 
     /// Legacy profile v2 metadata. This historical plaintext base64 in encryptedMetadata is NOT standard OpenTDF.
     /// The key-envelope profile never calls this helper. No legacy reader decides anything from it
-    /// (ADR-0047 §2 in arkavo-ios). It names the master playlist for players that look the playlist up.
+    /// (ADR-0047 §2 in arkavo-ios). It names the master playlist for players that look the playlist up. Its
+    /// `assetId` and `contentKeyId` are both `policyID`, the policy's `uuid`.
     private func addFMP4Metadata(
         to manifestData: Data,
-        assetID: String,
-        contentKeyID: String,
+        policyID: String,
         playlistFilename: String
     ) throws -> Data {
         // Parse existing manifest
@@ -1173,8 +1175,8 @@ public actor FMP4RecordingProtectionService {
         // Create fMP4 metadata (unencrypted, just base64-encoded)
         let fmp4Meta: [String: Any] = [
             "type": "fmp4-fairplay",
-            "assetId": assetID,
-            "contentKeyId": contentKeyID,
+            "assetId": policyID,
+            "contentKeyId": policyID,
             "playlistFilename": playlistFilename,
             "encryption": "cbcs-1-9",
             "protectedAt": protectedAtTimestamp
@@ -1193,11 +1195,11 @@ public actor FMP4RecordingProtectionService {
             manifest["encryptionInformation"] = encInfo
         }
 
-        // Add top-level meta section (required by IrohContentService). contentKeyId
-        // is the key URIs' uuid (the policy uuid); assetId is the recording's id.
+        // Add top-level meta section (required by IrohContentService). Both ids are
+        // the policy uuid, which is also the key URIs' uuid.
         manifest["meta"] = [
-            "assetId": assetID,
-            "contentKeyId": contentKeyID,
+            "assetId": policyID,
+            "contentKeyId": policyID,
             "protectedAt": protectedAtTimestamp
         ]
 

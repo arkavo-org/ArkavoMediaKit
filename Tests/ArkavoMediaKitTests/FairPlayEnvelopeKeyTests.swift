@@ -183,7 +183,7 @@ struct FairPlayEnvelopeKeyTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let movie = try await SyntheticMovie.make(in: directory)
-        let archive = try await service.protectVideo(videoURL: movie, assetID: "test-asset", policyJSON: policy,
+        let archive = try await service.protectVideo(videoURL: movie, policyJSON: policy,
                                                      profile: profile, kasKeyID: kasKeyID)
         let zip = try Archive(data: archive, accessMode: .read)
         let entry = try #require(zip[FairPlayPackage.manifestName])
