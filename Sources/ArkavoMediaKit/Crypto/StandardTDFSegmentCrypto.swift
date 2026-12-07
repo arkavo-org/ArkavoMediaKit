@@ -24,7 +24,8 @@ public actor StandardTDFSegmentCrypto {
     /// - Parameters:
     ///   - kasURL: KAS server URL for key wrapping/rewrap
     ///   - kasPublicKeyPEM: RSA public key (minimum 2048-bit)
-    ///   - policyJSON: Standard TDF policy JSON with uuid and body
+    ///   - policyJSON: Standard TDF policy JSON with uuid and body. Its `uuid` is the Policy ID and must be a lower-case
+    ///     canonical UUID (`FairPlayPolicy.uuid(ofPolicyJSON:)`); OpenTDFKit's `TDFPolicy` checks only that it exists.
     ///   - mimeType: MIME type for segments (default: video/mp2t for MPEG-TS)
     ///   - keySize: Key size (default: .bits256 for AES-256)
     ///   - mode: Encryption mode (default: .gcm for authenticated encryption)
@@ -37,6 +38,7 @@ public actor StandardTDFSegmentCrypto {
         mode: TDFEncryptionMode = .gcm
     ) throws {
         kasInfo = TDFKasInfo(url: kasURL, publicKeyPEM: kasPublicKeyPEM)
+        _ = try FairPlayPolicy.uuid(ofPolicyJSON: policyJSON)
         policy = try TDFPolicy(json: policyJSON)
         self.mimeType = mimeType
         self.keySize = keySize

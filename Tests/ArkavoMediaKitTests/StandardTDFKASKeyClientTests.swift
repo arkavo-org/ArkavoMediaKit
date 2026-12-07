@@ -223,7 +223,7 @@ final class FakeKAS: Sendable {
 
 private enum Fixture {
     static let kasURL = URL(string: "https://platform.example.com/kas")!
-    static let policyJSON = #"{"uuid":"asset-kas-001","body":{"dataAttributes":["https://example.com/attr/tier/value/premium"],"dissem":[]}}"#
+    static let policyJSON = #"{"uuid":"7c2e9a41-5b3d-4f6e-8a1c-0d2b4e6f8a9c","body":{"dataAttributes":["https://example.com/attr/tier/value/premium"],"dissem":[]}}"#
     static var policyBase64: String { Data(policyJSON.utf8).base64EncodedString() }
     static let wrappedKey = Data(repeating: 0x5A, count: 256).base64EncodedString()
     static let iv = Data(repeating: 0x01, count: 16).base64EncodedString()
@@ -443,6 +443,45 @@ struct RewrapTests {
         }
         #expect(kas.requestedURLs.withLock { $0 }.isEmpty)
     }
+
+    @Test("a policy whose uuid is not a hyphenated Policy ID is refused before any request")
+    func malformedPolicyIDThrows() async throws {
+        let kas = FakeKAS()
+        let client = StandardTDFKASKeyClient(urlSession: kas.install(), allowedKASOrigins: [kas.platformBase])
+
+        for uuid in ["asset-kas-001", "7c2e9a415b3d4f6e8a1c0d2b4e6f8a9c", "{7c2e9a41-5b3d-4f6e-8a1c-0d2b4e6f8a9c}"] {
+            let policy = Data(#"{"uuid":"\#(uuid)","body":{"dataAttributes":[],"dissem":[]}}"#.utf8).base64EncodedString()
+            await #expect(throws: FairPlayPolicy.Error.invalidUUID(uuid)) {
+                _ = try await client.unwrapKey(manifest: Fixture.hlsManifest(policy: policy), authToken: kas.expectedBearer)
+            }
+        }
+        let noUUID = Data(#"{"body":{}}"#.utf8).base64EncodedString()
+        await #expect(throws: FairPlayPolicy.Error.missingUUID) {
+            _ = try await client.unwrapKey(manifest: Fixture.hlsManifest(policy: noUUID), authToken: kas.expectedBearer)
+        }
+        #expect(kas.requestedURLs.withLock { $0 }.isEmpty)
+    }
+
+    @Test("a Policy ID in upper case is read, and the policy goes to the KAS as written with its binding unchanged")
+    func upperCasePolicyIDSentAsWritten() async throws {
+        let kas = FakeKAS()
+        let client = StandardTDFKASKeyClient(urlSession: kas.install(), allowedKASOrigins: [kas.platformBase])
+        let policy = Data(Fixture.policyJSON.replacingOccurrences(
+            of: "7c2e9a41-5b3d-4f6e-8a1c-0d2b4e6f8a9c", with: "7C2E9A41-5B3D-4F6E-8A1C-0D2B4E6F8A9C").utf8)
+        let binding = TDFCrypto.policyBinding(policy: policy, symmetricKey: SymmetricKey(data: Data(repeating: 0xAB, count: 16)))
+
+        _ = try await client.unwrapKey(
+            manifest: Fixture.hlsManifest(policy: policy.base64EncodedString(), bindingAlg: binding.alg,
+                                          bindingHash: binding.hash),
+            authToken: kas.expectedBearer)
+
+        let json = try #require(kas.rewrapRequestJSON.withLock { $0 })
+        let request = try #require(try JSONSerialization.jsonObject(with: json) as? [String: Any])
+        let first = try #require((request["requests"] as? [[String: Any]])?.first)
+        #expect((first["policy"] as? [String: Any])?["body"] as? String == policy.base64EncodedString())
+        let kao = try #require((first["keyAccessObjects"] as? [[String: Any]])?.first?["keyAccessObject"] as? [String: Any])
+        #expect((kao["policyBinding"] as? [String: Any])?["hash"] as? String == binding.hash)
+    }
 }
 
 // MARK: - StandardTDFKeyProvider wiring
@@ -507,6 +546,21 @@ struct KeyProviderTests {
         )
         await #expect(throws: KeyProviderError.noPrivateKey) {
             _ = try await provider.unwrapSegmentKey(tdfData: try Fixture.tdfArchive(), useKASRewrap: false)
+        }
+    }
+
+    @Test("a segment key is wrapped only under a policy whose uuid is a lower-case canonical Policy ID")
+    func generateRefusesMalformedPolicyID() async throws {
+        // Not a key: wrapping would fail with another error if the policy were not checked first.
+        let provider = StandardTDFKeyProvider(
+            kasURL: Fixture.kasURL, kasPublicKeyPEM: "not a key", sessionManager: TDF3MediaSession())
+        let policy = MediaDRMPolicy()
+        for uuid in ["asset-kas-001", "7C2E9A41-5B3D-4F6E-8A1C-0D2B4E6F8A9C"] {
+            let policyJSON = Data(#"{"uuid":"\#(uuid)","body":{"dataAttributes":[],"dissem":[]}}"#.utf8)
+            await #expect(throws: FairPlayPolicy.Error.invalidUUID(uuid)) {
+                _ = try await provider.generateWrappedSegmentKey(
+                    assetID: "asset-kas-001", segmentIndex: 0, policy: policy, policyJSON: policyJSON)
+            }
         }
     }
 }

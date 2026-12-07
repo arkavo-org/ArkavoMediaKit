@@ -245,7 +245,7 @@ struct HLSTDFPackagerPolicyTests {
     @Test("policyJSON embeds caller policy and KAS-contract binding")
     func callerPolicyEmbeddedWithKASBinding() async throws {
         let assetID = "asset-policy-002"
-        let policyJSON = Data(#"{"uuid":"asset-policy-002","body":{"dataAttributes":["https://example.com/attr/tier/value/premium"],"dissem":[]}}"#.utf8)
+        let policyJSON = Data(#"{"uuid":"2b9c4f1e-0d8a-4c7f-9e1d-3b5a6c8f0e2d","body":{"dataAttributes":["https://example.com/attr/tier/value/premium"],"dissem":[]}}"#.utf8)
         let (fixture, cleanup) = try makeFixture(segmentBytes: [Data(repeating: 0x22, count: 2048)])
         defer { cleanup() }
 
@@ -271,5 +271,35 @@ struct HLSTDFPackagerPolicyTests {
         // the policy that binding covers is the caller's JSON verbatim.
         let verified = try kasVerifyBinding(encInfo, kasKeyPair: kasKeyPair)
         #expect(verified.policyJSON == policyJSON)
+    }
+
+    // MARK: - (d) the Policy ID is written lower case and canonical only
+
+    static let malformedPolicyIDs = [
+        "asset-policy-002", "2B9C4F1E-0D8A-4C7F-9E1D-3B5A6C8F0E2D", "2b9c4f1e0d8a4c7f9e1d3b5a6c8f0e2d",
+        "urn:uuid:2b9c4f1e-0d8a-4c7f-9e1d-3b5a6c8f0e2d",
+    ]
+
+    @Test("a caller policy whose uuid is not a lower-case canonical Policy ID is refused before any key is made",
+          arguments: malformedPolicyIDs)
+    func packagerRefusesMalformedPolicyID(uuid: String) async throws {
+        let (fixture, cleanup) = try makeFixture(segmentBytes: [Data(repeating: 0x22, count: 16)])
+        defer { cleanup() }
+        // Not a key: wrapping would fail with another error if the policy were not checked first.
+        let packager = HLSTDFPackager(kasURL: URL(string: "https://kas.example.com")!, kasPublicKeyPEM: "not a key")
+        let policyJSON = Data(#"{"uuid":"\#(uuid)","body":{"dataAttributes":[],"dissem":[]}}"#.utf8)
+        await #expect(throws: FairPlayPolicy.Error.invalidUUID(uuid)) {
+            _ = try await packager.package(hlsResult: fixture, assetID: "a", policyJSON: policyJSON)
+        }
+    }
+
+    @Test("standard TDF segment encryption refuses a policy whose uuid is not a lower-case canonical Policy ID",
+          arguments: malformedPolicyIDs)
+    func segmentCryptoRefusesMalformedPolicyID(uuid: String) {
+        let policyJSON = Data(#"{"uuid":"\#(uuid)","body":{"dataAttributes":[],"dissem":[]}}"#.utf8)
+        #expect(throws: FairPlayPolicy.Error.invalidUUID(uuid)) {
+            _ = try StandardTDFSegmentCrypto(kasURL: URL(string: "https://kas.example.com")!,
+                                             kasPublicKeyPEM: "not a key", policyJSON: policyJSON)
+        }
     }
 }
