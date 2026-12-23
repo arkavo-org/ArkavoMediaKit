@@ -85,6 +85,38 @@ playback; `verifyInventory` takes every entry but `manifest.json` and the payloa
 entry. Public checks alone cannot authenticate the policy: the KSM validates its
 secret bindings before returning the CKC. Only the KSM decrypts track keys.
 
+## Assertions
+
+`protectVideo(..., profile: .keyEnvelope, assertions:)` adds TDF assertions to the
+manifest:
+
+```swift
+TDFAssertion(id: "statement-1", type: "other", scope: "payload", appliesToState: "encrypted",
+             statement: .init(format: .init(rawValue: "json"), schema: "urn:example:1", value: .string(json)))
+```
+
+The package writes each `binding`: `method: "jws"` and, as `signature`, a compact HS256
+JWS keyed with the DEK, as the OpenTDF SDKs write and verify it. Its claims are
+`assertionHash`, the hex SHA-256 of the assertion's RFC 8785 JSON without `binding`, and
+`assertionSig`, base64(payload segment tag ‖ the raw 32 bytes of that SHA-256). Without
+assertions the manifest has no `assertions` member.
+
+Refused with `FairPlayKeyEnvelope.AssertionError`, before any other work:
+
+- what OpenTDF readers would not all hash the same way: an absent or empty `id`, `type`,
+  `scope`, `appliesToState`, `format` or `value`, an empty `schema`, and a statement value
+  that is not a string (put JSON in a string);
+- a repeated `id`, and a `binding` from the caller;
+- an `assertions` member over 256 KiB, bindings included;
+- any profile but `.keyEnvelope`.
+
+A manifest that assertions take over 2 MiB, the most the license service accepts, is
+refused once it is built. Only a caller's policy of hundreds of KiB makes one.
+
+`FairPlayKeyEnvelope.assertions(ofManifestJSON:)` reads them, and `validateManifest`
+requires that it can. Neither verifies a binding: that takes the DEK, which players
+never have.
+
 ## Getting the wrapping key
 
 The DEK is wrapped to the license service's envelope key, a KSM-only ML-KEM-1024 key. It is
@@ -121,8 +153,8 @@ curl -s https://platform.arkavo.net/media/v1/envelope-key | jq -r .publicKey \
 
 ## Verification
 
-`swift test --filter 'FairPlayKeyEnvelopeTests|FairPlayEnvelopeKeyTests|TDFContentKeyDelegate|FairPlayComponentsTests'`
-covers the ML-KEM-1024/AES-GCM round trip, policy/root bindings, ciphertext and media
+`swift test --filter 'FairPlayKeyEnvelopeTests|FairPlayAssertionsTests|FairPlayEnvelopeKeyTests|TDFContentKeyDelegate|FairPlayComponentsTests'`
+covers the ML-KEM-1024/AES-GCM round trip, policy/root/assertion bindings, ciphertext and media
 mutation, encrypted payload transport, fail-closed missing payload, a real
 synthetic video+AAC packaging run, and the envelope-key fetch against stubbed
 responses. To export test-only archives and keys:

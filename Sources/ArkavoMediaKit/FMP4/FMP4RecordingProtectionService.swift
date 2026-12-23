@@ -1,6 +1,7 @@
 import AVFoundation
 import CryptoKit
 import Foundation
+import OpenTDFKit
 
 // MARK: - fMP4 Recording Protection Service
 
@@ -72,18 +73,29 @@ public actor FMP4RecordingProtectionService {
     ///   - kasKeyID: The `kid` written on the envelope KAO, by which the license service picks the unwrapping key.
     ///     It overrides the envelope key's own `kid` (the fetched one, or for `kasPublicKeyPEM` the id derived from
     ///     the key). `.legacyV2` ignores it.
+    ///   - assertions: TDF assertions to add to the manifest, for `.keyEnvelope` only. The package writes each one's
+    ///     binding, keyed with the DEK. Each needs a unique `id`, a `type`, a `scope`, an `appliesToState`, a statement
+    ///     `format` and a string statement `value`, none of them empty, and no `binding`. They are checked before any
+    ///     other work, and take at most `FairPlayKeyEnvelope.maximumAssertionsSize` bytes. Empty: the manifest has no
+    ///     `assertions`.
     /// - Returns: The TDF ZIP archive.
     /// - Throws: `FMP4ProtectionError.packagingFailed` for more than 4,093 segments, an archive over 4,294,967,295
     ///   bytes (a ZIP without ZIP64), a source whose NAL unit lengths are not 4 bytes, or a video sample of more than 42
     ///   subsamples; `unsupportedAudio` for sound that cannot be made into an audio component covering the video,
     ///   rather than drop it. `FairPlayEnvelopeKeyError` when `.keyEnvelope` gets no usable envelope key, fetched or
-    ///   given as `kasPublicKeyPEM`.
+    ///   given as `kasPublicKeyPEM`. `FairPlayKeyEnvelope.AssertionError` for `assertions` with another profile, or that
+    ///   the package cannot bind or hold.
     public func protectVideo(
         videoURL: URL,
         policyJSON: Data? = nil,
         profile: PackagingProfile = .legacyV2,
-        kasKeyID: String? = nil
+        kasKeyID: String? = nil,
+        assertions: [TDFAssertion] = []
     ) async throws -> Data {
+        guard assertions.isEmpty || profile == .keyEnvelope else {
+            throw FairPlayKeyEnvelope.AssertionError.unsupportedProfile
+        }
+        try FairPlayKeyEnvelope.checkAssertions(assertions)
         let policy = policyJSON ?? FairPlayPolicy.placeholderJSON()
         let contentKeyID = try FairPlayPolicy.uuid(ofPolicyJSON: policy)
         // The packager writes the component list from the keys it makes: a policy that has one is refused first.
@@ -386,7 +398,8 @@ public actor FMP4RecordingProtectionService {
             })
             let envelope = try FairPlayKeyEnvelope.build(
                 componentKeys: componentKeys, iv: constantIV, policyJSON: policy,
-                mediaDigests: mediaDigests, kasURL: kasURL, publicKey: envelopeKey, kasKeyID: kid)
+                mediaDigests: mediaDigests, kasURL: kasURL, publicKey: envelopeKey, kasKeyID: kid,
+                assertions: assertions)
             enhancedManifestData = envelope.manifest
             try envelope.payload.write(to: tempDir.appendingPathComponent(FairPlayKeyEnvelope.payloadName))
             entryNames.append(FairPlayKeyEnvelope.payloadName)
