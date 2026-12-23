@@ -10,13 +10,23 @@ import ZIPFoundation
 struct RecordingVideoDigestTests {
     private static let policy = Data(#"{"uuid":"6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d","body":{"dataAttributes":[],"dissem":[]}}"#.utf8)
 
-    /// An edit of a 90-frame movie whose sync samples are at most 30 frames apart.
+    /// An edit of a 90-frame movie from the system's encoder, which chooses the sync samples and B-frames itself: they
+    /// differ between machines, so tests of these movies hold for any layout.
     enum Edit: CaseIterable, CustomTestStringConvertible {
         case none, headTrimmed, tailTrimmed, middleCut, repeated, slowed, delayed, reorderedHeadTrimmed, reorderedTailTrimmed
 
         var testDescription: String { "\(self)" }
-        /// Whether the movie has B-frames.
+        /// Whether the encoder is asked for B-frames.
         var reordered: Bool { self == .reorderedHeadTrimmed || self == .reorderedTailTrimmed }
+        /// The frames the edits show.
+        var shown: Int {
+            switch self {
+            case .none, .slowed, .delayed: 90
+            case .headTrimmed, .tailTrimmed, .reorderedHeadTrimmed, .reorderedTailTrimmed: 50
+            case .middleCut: 40
+            case .repeated: 120
+            }
+        }
 
         func apply(to track: AVMutableMovieTrack) throws {
             func frames(_ range: Range<Int64>) -> CMTimeRange {
@@ -86,8 +96,10 @@ struct RecordingVideoDigestTests {
             let (edits, transform, size) = try await track.load(.segments, .preferredTransform, .naturalSize)
             let format = try #require(try await track.load(.formatDescriptions).first)
             var bytes = DigestBytes()
+            let sets = try Self.parameterSets(of: format)
             bytes.header(track: track.trackID, timescale: try await track.load(.naturalTimeScale), size: size,
-                         transform: transform, sets: try Self.parameterSets(of: format),
+                         transform: transform,
+                         sps: sets.filter { $0[0] & 0x1F == 7 }, pps: sets.filter { $0[0] & 0x1F == 8 },
                          edits: edits.map { ($0.isEmpty, $0.timeMapping) })
             for (buffer, sample) in zip(buffers, samples) {
                 let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false)
@@ -106,18 +118,14 @@ struct RecordingVideoDigestTests {
     @Test("the digest of a movie of fixed bytes never changes")
     func vector() async throws {
         try await withDirectory { directory in
-            let sets = [H264TestStream.sps, H264TestStream.pps]
             // Decoded 0, 1, 2 and presented 0, 2, 1, in thirtieths of a second.
-            func sample(_ presented: Int64, _ slice: Data) -> (presented: Int64, bytes: Data) {
-                (presented, Data([0, 0, 0, UInt8(slice.count)]) + slice)
-            }
-            let samples = [sample(0, H264TestStream.slice(isIDR: true, count: 64)),
-                           sample(2, H264TestStream.slice(isIDR: false, count: 40)),
-                           sample(1, H264TestStream.slice(isIDR: false, count: 48, filler: 0x33))]
+            let samples = [FixedSample(0, isSync: true, H264TestStream.slice(isIDR: true, count: 64)),
+                           FixedSample(2, H264TestStream.slice(isIDR: false, count: 40)),
+                           FixedSample(1, H264TestStream.slice(isIDR: false, count: 48, filler: 0x33))]
             // A quarter turn, as a portrait recording has.
             let transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 180, ty: 0)
             let url = directory.appendingPathComponent("vector.mov")
-            try await Self.write(samples, sets: sets, transform: transform, to: url)
+            try await Self.write(samples, transform: transform, to: url)
 
             func time(_ frames: Int64) -> CMTime { CMTime(value: frames, timescale: 30) }
             let format = try #require(try await AVURLAsset(url: url).loadTracks(withMediaType: .video).first?
@@ -125,11 +133,13 @@ struct RecordingVideoDigestTests {
             let dimensions = CMVideoFormatDescriptionGetDimensions(format)
             let all = CMTimeRange(start: .zero, duration: time(3))
             var bytes = DigestBytes()
-            bytes.header(track: 1, timescale: 600, size: CGSize(width: Int(dimensions.width), height: Int(dimensions.height)),
-                         transform: transform, sets: sets, edits: [(false, CMTimeMapping(source: all, target: all))])
+            let size = CGSize(width: Int(dimensions.width), height: Int(dimensions.height))
+            bytes.header(track: 1, timescale: 600, size: size,
+                         transform: transform, sps: [H264TestStream.sps], pps: [H264TestStream.pps],
+                         edits: [(false, CMTimeMapping(source: all, target: all))])
             for (index, sample) in samples.enumerated() {
                 bytes.sample(presentation: time(sample.presented), decode: time(Int64(index)), duration: time(1),
-                             isSync: index == 0, sample.bytes)
+                             isSync: sample.isSync, sample.bytes)
             }
             bytes.end(count: 3)
             let digest = try await read(url).digest
@@ -157,43 +167,120 @@ struct RecordingVideoDigestTests {
         return (files, kas)
     }
 
-    /// The answer to which pictures an app must check: all of these, not only those its edits present.
-    @Test("a package holds and shows every sample the reader returns, those the edits hide included", arguments: Edit.allCases)
+    /// The samples of `url`'s package, decrypted, after checking that the package shows each of them.
+    private func packagedSamples(of url: URL, expecting digest: Data) async throws -> [Data] {
+        let (files, kas) = try await protect(url, expecting: digest)
+        let manifest = try #require(files["manifest.json"]), payload = try #require(files["0.payload"])
+        let root = try #require(JSONSerialization.jsonObject(with: manifest) as? [String: Any])
+        let information = try #require(root["encryptionInformation"] as? [String: Any])
+        let access = try #require((information["keyAccess"] as? [[String: Any]])?.first)
+        let dek = try kas.unwrap(try #require(access["wrappedKey"] as? String))
+        let plaintext = try AES.GCM.open(.init(combined: payload), using: SymmetricKey(data: dek))
+        let envelope = try #require(JSONSerialization.jsonObject(with: plaintext) as? [String: Any])
+        let encodedKey = try #require((envelope["tracks"] as? [[String: String]])?.first?["key"])
+        let segments = (0 ..< files.count).compactMap { files[FairPlayPackage.segmentName(.video, index: $0)] }
+        let package = try FMP4PackageReader(initSegment: try #require(files["video-init.mp4"]), segments: segments,
+                                            key: try #require(Data(base64Encoded: encodedKey)))
+        let samples = try #require(package.samples[1])
+        let durations = package.segments.joined().flatMap(\.durations)
+        #expect(durations.count == samples.count && durations.allSatisfy { $0 > 0 })
+        return samples
+    }
+
+    @Test("a package holds every sample the reader returns, whatever the encoder's layout", arguments: Edit.allCases)
     func packagedSamples(_ edit: Edit) async throws {
         try await withDirectory { directory in
             let url = try await movie(edit, in: directory)
+            let (digest, _, samples) = try await read(url)
+            #expect(try await packagedSamples(of: url, expecting: digest) == samples)
+            // Besides the frames its edits show, a layout may need others, or some again where two edits meet.
+            #expect(samples.count >= edit.shown)
+        }
+    }
+
+    /// The answer to which pictures an app must check: all of these, not only those the edits show. The movie has two
+    /// groups of six frames, written without an encoder, so which samples an edit hides is known.
+    @Test("a package holds and shows the samples the edits hide: the lead-in, and what the last pictures need",
+          arguments: FixedEdit.allCases)
+    func hiddenSamples(_ edit: FixedEdit) async throws {
+        try await withDirectory { directory in
+            let url = directory.appendingPathComponent("fixed.mov")
+            try await Self.write(Self.twoGroups, to: url)
+            let movie = AVMutableMovie(url: url, options: nil)
+            try edit.apply(to: try #require(movie.tracks(withMediaType: .video).first))
+            try movie.writeHeader(to: url, fileType: .mov, options: .addMovieHeaderToDestination)
+
             let (digest, buffers, samples) = try await read(url)
-            let (files, kas) = try await protect(url, expecting: digest)
-
-            let manifest = try #require(files["manifest.json"]), payload = try #require(files["0.payload"])
-            let root = try #require(JSONSerialization.jsonObject(with: manifest) as? [String: Any])
-            let information = try #require(root["encryptionInformation"] as? [String: Any])
-            let access = try #require((information["keyAccess"] as? [[String: Any]])?.first)
-            let dek = try kas.unwrap(try #require(access["wrappedKey"] as? String))
-            let plaintext = try AES.GCM.open(.init(combined: payload), using: SymmetricKey(data: dek))
-            let envelope = try #require(JSONSerialization.jsonObject(with: plaintext) as? [String: Any])
-            let encodedKey = try #require((envelope["tracks"] as? [[String: String]])?.first?["key"])
-            let segments = (0 ..< files.count).compactMap { files[FairPlayPackage.segmentName(.video, index: $0)] }
-            let package = try FMP4PackageReader(initSegment: try #require(files["video-init.mp4"]), segments: segments,
-                                                key: try #require(Data(base64Encoded: encodedKey)))
-            #expect(package.samples[1] == samples)
-            let durations = package.segments.joined().flatMap(\.durations)
-            #expect(durations.count == samples.count && durations.allSatisfy { $0 > 0 })
-
-            // The hidden samples lead in from the sync sample before an edit, or follow its end among B-frames.
-            let hidden = buffers.filter(isHidden).map { Int(($0.presentationTimeStamp.seconds * 30).rounded()) }
-            switch edit {
-            case .headTrimmed: #expect(hidden.contains { (30 ..< 40).contains($0) })
-            case .middleCut: #expect(hidden.contains { (60 ..< 70).contains($0) })
-            case .reorderedHeadTrimmed, .reorderedTailTrimmed: #expect(!hidden.isEmpty)
-            // Whether a sample follows the end is up to the encoder's B-frames.
-            case .tailTrimmed: #expect(hidden.allSatisfy { $0 >= 50 })
-            case .none, .repeated, .slowed, .delayed: #expect(hidden.isEmpty)
+            func frames(_ buffers: [CMSampleBuffer]) -> [Int64] {
+                buffers.map { CMTimeConvertScale($0.presentationTimeStamp, timescale: 30, method: .default).value }
             }
-            switch edit {
-            case .repeated: #expect(samples.count == 120 && samples.suffix(30) == samples.prefix(30))
-            case .none, .slowed, .delayed: #expect(samples.count == 90)
-            default: #expect(samples.count < 90)
+            if let packaged = edit.packaged {
+                #expect(frames(buffers) == packaged)
+                #expect(frames(buffers.filter(isHidden)) == edit.hidden)
+            } else {
+                // Which samples the reader returns twice is its choice. It leaves none out.
+                #expect(Set(frames(buffers)) == Set(0 ..< 12))
+            }
+            let bytes = Dictionary(uniqueKeysWithValues: Self.twoGroups.map { ($0.presented, $0.bytes) })
+            #expect(samples == frames(buffers).map { bytes[$0] })
+            #expect(try await packagedSamples(of: url, expecting: digest) == samples)
+        }
+    }
+
+    /// Twelve frames in decode order: I P B B P B, twice, each group closed. By presentation: 0 3 1 2 5 4, 6 9 7 8 11 10.
+    private static let twoGroups = [0, 3, 1, 2, 5, 4, 6, 9, 7, 8, 11, 10].map { (frame: Int64) in
+        let isSync = frame % 6 == 0
+        return FixedSample(frame, isSync: isSync,
+                           H264TestStream.slice(isIDR: isSync, count: 64, filler: 0x40 + UInt8(frame)))
+    }
+
+    /// An edit of `twoGroups`, and by presentation frame the samples a reader returns for it.
+    enum FixedEdit: CaseIterable, CustomTestStringConvertible {
+        case none, headTrimmed, tailTrimmed, middleCut, repeated, slowed, slowedWithinGroups, delayed
+
+        var testDescription: String { "\(self)" }
+
+        func apply(to track: AVMutableMovieTrack) throws {
+            func frames(_ start: Int64, _ end: Int64) -> CMTimeRange {
+                CMTimeRange(start: CMTime(value: start, timescale: 30), end: CMTime(value: end, timescale: 30))
+            }
+            switch self {
+            case .none: break
+            case .headTrimmed: track.removeTimeRange(frames(0, 8))
+            case .tailTrimmed: track.removeTimeRange(frames(8, 12))
+            case .middleCut: track.removeTimeRange(frames(2, 8))
+            case .repeated:
+                try track.insertTimeRange(frames(8, 10), of: track, at: frames(12, 12).start, copySampleData: false)
+            case .slowed: track.scaleTimeRange(frames(6, 12), toDuration: frames(0, 12).duration)
+            case .slowedWithinGroups: track.scaleTimeRange(frames(2, 8), toDuration: frames(0, 12).duration)
+            case .delayed: track.insertEmptyTimeRange(frames(0, 6))
+            }
+        }
+
+        /// In decode order. Nil when edits that show all the media meet within a group: the reader may then go back to
+        /// the group's sync sample.
+        var packaged: [Int64]? {
+            let all: [Int64] = [0, 3, 1, 2, 5, 4, 6, 9, 7, 8, 11, 10]
+            return switch self {
+            case .none, .slowed, .delayed: all
+            case .slowedWithinGroups: nil
+            // From the sync sample before frame 8.
+            case .headTrimmed: [6, 9, 7, 8, 11, 10]
+            // Through frame 7, which is decoded after 9.
+            case .tailTrimmed: [0, 3, 1, 2, 5, 4, 6, 9, 7]
+            // Through frame 1, which is decoded after 3, then from the sync sample before 8.
+            case .middleCut: [0, 3, 1, 6, 9, 7, 8, 11, 10]
+            case .repeated: all + [6, 9, 7, 8]
+            }
+        }
+
+        var hidden: [Int64] {
+            switch self {
+            case .none, .slowed, .slowedWithinGroups, .delayed: []
+            case .headTrimmed: [6, 7]
+            case .tailTrimmed: [9]
+            case .middleCut: [3, 6, 7]
+            case .repeated: [6, 7]
             }
         }
     }
@@ -201,25 +288,26 @@ struct RecordingVideoDigestTests {
     @Test("a video whose bytes, samples or edits changed after the check is refused before the device signs")
     func mismatch() async throws {
         try await withDirectory { directory in
-            let checked = try await movie(.none, in: directory)
-            let (digest, _, samples) = try await read(checked)
+            func write(_ name: String, _ samples: [FixedSample]) async throws -> URL {
+                let url = directory.appendingPathComponent(name)
+                try await Self.write(samples, to: url)
+                return url
+            }
+            let checked = try await write("checked.mov", Self.twoGroups)
+            let digest = try await read(checked).digest
 
-            let changedByte = directory.appendingPathComponent("byte.mov")
-            var bytes = try Data(contentsOf: checked)
-            let last = try #require(samples.last)
-            let sample = try #require(bytes.range(of: last))
-            bytes[sample.upperBound - 1] ^= 1
-            try bytes.write(to: changedByte)
-
-            let changedEdit = directory.appendingPathComponent("edit.mov")
-            try FileManager.default.copyItem(at: checked, to: changedEdit)
+            var changedByte = Self.twoGroups
+            changedByte[4].bytes[60] ^= 1
+            var swapped = Self.twoGroups
+            (swapped[2].bytes, swapped[3].bytes) = (swapped[3].bytes, swapped[2].bytes)
+            let changedEdit = try await write("edit.mov", Self.twoGroups)
             let edited = AVMutableMovie(url: changedEdit, options: nil)
-            try Edit.slowed.apply(to: try #require(edited.tracks(withMediaType: .video).first))
+            try FixedEdit.slowed.apply(to: try #require(edited.tracks(withMediaType: .video).first))
             try edited.writeHeader(to: changedEdit, fileType: .mov, options: .addMovieHeaderToDestination)
 
-            let another = try await SyntheticMovie.make(in: directory, frames: 89, keyFrameInterval: 30)
-            for url in [changedByte, changedEdit, another] {
-                await #expect(throws: RecordingVideoDigest.Error.mismatch) {
+            for url in [try await write("byte.mov", changedByte), try await write("swapped.mov", swapped), changedEdit,
+                        try await write("shorter.mov", Self.twoGroups.dropLast(1))] {
+                await #expect(throws: RecordingVideoDigest.Error.mismatch, "\(url.lastPathComponent)") {
                     try await protect(url, expecting: digest, signer: true)
                 }
             }
@@ -233,19 +321,22 @@ struct RecordingVideoDigestTests {
     @Test("several video tracks, or several formats in one, have no digest and are refused with one expected")
     func ambiguousVideo() async throws {
         try await withDirectory { directory in
-            let first = AVURLAsset(url: try await SyntheticMovie.make(in: directory))
-            // Another H.264 profile, so another format description.
-            let second = AVURLAsset(url: try await SyntheticMovie.make(in: directory, frameReordering: true))
+            // The same slices under other parameter sets, so another format description. Nothing here decodes them.
+            let baseline = H264SliceHeaderFixtures.baseline
+            let first = directory.appendingPathComponent("first.mov")
+            let second = directory.appendingPathComponent("second.mov")
+            try await Self.write(Self.twoGroups, to: first)
+            try await Self.write(Self.twoGroups, sets: [Data(hex: baseline.sps), Data(hex: baseline.pps)], to: second)
             for (tracks, error) in [(2, RecordingVideoDigest.Error.severalVideoTracks), (1, .severalFormats)] {
                 let composition = AVMutableComposition()
                 var target: AVMutableCompositionTrack?
-                for asset in [first, second] {
+                for asset in [AVURLAsset(url: first), AVURLAsset(url: second)] {
                     if target == nil || tracks == 2 {
                         target = composition.addMutableTrack(withMediaType: .video,
                                                              preferredTrackID: kCMPersistentTrackID_Invalid)
                     }
                     let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
-                    try target?.insertTimeRange(CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 2)),
+                    try target?.insertTimeRange(CMTimeRange(start: .zero, duration: CMTime(value: 12, timescale: 30)),
                                                 of: track, at: tracks == 2 ? .zero : composition.duration)
                 }
                 let url = directory.appendingPathComponent("\(tracks).mov")
@@ -267,7 +358,7 @@ struct RecordingVideoDigestTests {
         #expect(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
             format, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil,
             parameterSetCountOut: &count, nalUnitHeaderLengthOut: &lengthSize) == noErr)
-        #expect(count == 2 && lengthSize == 4)
+        #expect(lengthSize == 4)
         return try (0 ..< count).map { index in
             var pointer: UnsafePointer<UInt8>?, size = 0
             #expect(CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
@@ -277,9 +368,22 @@ struct RecordingVideoDigestTests {
         }
     }
 
-    /// Writes `samples`, in decode order a thirtieth of a second apart, the first a sync sample.
-    private static func write(_ samples: [(presented: Int64, bytes: Data)], sets: [Data], transform: CGAffineTransform,
-                              to url: URL) async throws {
+    /// One sample of a movie written without an encoder: a slice, and the frame it is presented as.
+    private struct FixedSample {
+        let presented: Int64
+        let isSync: Bool
+        var bytes: Data
+
+        init(_ presented: Int64, isSync: Bool = false, _ slice: Data) {
+            self.presented = presented
+            self.isSync = isSync
+            bytes = Data([0, 0, 0, UInt8(slice.count)]) + slice
+        }
+    }
+
+    /// Writes `samples`, in decode order a thirtieth of a second apart, under one SPS and one PPS.
+    private static func write(_ samples: [FixedSample], sets: [Data] = [H264TestStream.sps, H264TestStream.pps],
+                              transform: CGAffineTransform = .identity, to url: URL) async throws {
         var format: CMFormatDescription?
         #expect(sets[0].withUnsafeBytes { sps in
             sets[1].withUnsafeBytes { pps in
@@ -313,7 +417,7 @@ struct RecordingVideoDigestTests {
                 allocator: nil, dataBuffer: data, formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 1,
                 sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &buffer) == noErr)
             let ready = try #require(buffer)
-            if index > 0, let attachments = CMSampleBufferGetSampleAttachmentsArray(ready, createIfNecessary: true) {
+            if !sample.isSync, let attachments = CMSampleBufferGetSampleAttachmentsArray(ready, createIfNecessary: true) {
                 CFDictionarySetValue(unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self),
                                      Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
                                      Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
@@ -331,19 +435,20 @@ struct RecordingVideoDigestTests {
 private struct DigestBytes {
     private(set) var data = Data("arkavo:recording-video-digest:1\n".utf8)
 
-    mutating func header(track: Int32, timescale: Int32, size: CGSize, transform: CGAffineTransform, sets: [Data],
-                         edits: [(isEmpty: Bool, mapping: CMTimeMapping)]) {
+    mutating func header(track: Int32, timescale: Int32, size: CGSize, transform: CGAffineTransform, sps: [Data],
+                         pps: [Data], edits: [(isEmpty: Bool, mapping: CMTimeMapping)]) {
         integer(Int64(track), bytes: 4)
         integer(Int64(timescale), bytes: 4)
         for value in [size.width, size.height, transform.a, transform.b, transform.c, transform.d, transform.tx, transform.ty] {
             integer(value.isZero ? 0 : Int64(bitPattern: Double(value).bitPattern), bytes: 8)
         }
         data += Data("avc1".utf8) + [4]
-        // One SPS, then one PPS.
-        for set in sets {
-            integer(1, bytes: 4)
-            integer(Int64(set.count), bytes: 4)
-            data += set
+        for sets in [sps, pps] {
+            integer(Int64(sets.count), bytes: 4)
+            for set in sets {
+                integer(Int64(set.count), bytes: 4)
+                data += set
+            }
         }
         integer(Int64(edits.count), bytes: 4)
         for edit in edits {

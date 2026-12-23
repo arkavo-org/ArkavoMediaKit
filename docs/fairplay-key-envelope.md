@@ -186,8 +186,12 @@ shows all of them, one after another at their own durations:
 | Ends among B-frames | Also the samples after the end that the last pictures need, though the source hides them. |
 | Cuts out the middle | Nothing of the cut, but for those two kinds. The parts follow each other. |
 | Shows media again | Those samples again, with their own lead-in. |
-| Changes the speed | Each sample once, at its original speed. |
+| Changes the speed | Its samples at their original speed. |
 | Empty | Nothing: the gap is closed. |
+
+Where two edits meet between sync samples, the reader may go back to the sync sample and
+return some samples again, even when both edits together show all the media, as with a
+change of speed or a gap. The package then shows those samples twice.
 
 A reader that decodes never outputs the hidden pictures
 (`kCMSampleAttachmentKey_DoNotDisplay`). An app that checks only its output leaves
