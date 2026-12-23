@@ -163,7 +163,8 @@ struct FairPlayAssertionsTests {
             #expect(throws: error) { try self.package(assertions) }
         }
         await #expect(throws: AssertionError.unsupportedProfile) {
-            try await service.protectVideo(videoURL: video, policyJSON: Data(), assertions: [assertion()])
+            try await service.protectVideo(videoURL: video, policyJSON: Data(), profile: .legacyV2,
+                                           assertions: [assertion()])
         }
     }
 
@@ -252,7 +253,7 @@ struct FairPlayAssertionsTests {
 
 /// Verifies a manifest's assertions as the OpenTDF Go SDK's `Reader.buildKey`, `Assertion.Verify` and
 /// `Assertion.GetHash` do (opentdf/platform, sdk/v0.37.0), apart from the code under test.
-private enum OpenTDFAssertionVerifier {
+enum OpenTDFAssertionVerifier {
     enum Failure: Error { case jws, assertionHash, assertionSignature }
 
     /// The ids of the verified assertions, in order.

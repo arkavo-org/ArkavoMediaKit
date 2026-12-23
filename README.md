@@ -236,7 +236,9 @@ player.play()
 
 ## FairPlay package profile v2 (0.4.0)
 
-`FMP4RecordingProtectionService.protectVideo(videoURL:policyJSON:)` writes FairPlay package profile v2 (ADR-0055 in arkavo-ios). Since 0.7.0 the policy's `uuid`, the Policy ID, is the package's only identifier: the key URIs, `meta.assetId` and `meta.contentKeyId` are all it, and `protectVideo` no longer takes an `assetID`.
+`FMP4RecordingProtectionService.protectVideo` now writes the [key-envelope profile](docs/fairplay-key-envelope.md) unless the caller names another. **This is a behaviour change:** the default was profile v2, which now takes `profile: .legacyV2`.
+
+`FMP4RecordingProtectionService.protectVideo(videoURL:policyJSON:profile: .legacyV2)` writes FairPlay package profile v2 (ADR-0055 in arkavo-ios). Since 0.7.0 the policy's `uuid`, the Policy ID, is the package's only identifier: the key URIs, `meta.assetId` and `meta.contentKeyId` are all it, and `protectVideo` no longer takes an `assetID`.
 
 | Entry | Contents |
 |---|---|

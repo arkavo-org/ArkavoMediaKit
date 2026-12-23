@@ -76,7 +76,7 @@ struct FMP4SegmentationTests {
         let kas = try TestKASKeyPair()
         let service = FMP4RecordingProtectionService(
             kasURL: URL(string: "https://platform.arkavo.net")!, kasPublicKeyPEM: kas.spkiPublicKeyPEM)
-        let archive = try await service.protectVideo(videoURL: movie)
+        let archive = try await service.protectVideo(videoURL: movie, profile: .legacyV2)
 
         let zip = try Archive(data: archive, accessMode: .read)
         var files: [String: Data] = [:]
@@ -118,7 +118,7 @@ struct FMP4SegmentationTests {
         let kas = try TestKASKeyPair()
         let service = FMP4RecordingProtectionService(
             kasURL: URL(string: "https://platform.arkavo.net")!, kasPublicKeyPEM: kas.spkiPublicKeyPEM)
-        let archive = try await service.protectVideo(videoURL: movie)
+        let archive = try await service.protectVideo(videoURL: movie, profile: .legacyV2)
 
         let zip = try Archive(data: archive, accessMode: .read)
         var files: [String: Data] = [:]
@@ -160,7 +160,7 @@ struct FMP4SegmentationTests {
         let movie = try await SyntheticMovie.make(in: dir, frames: 10)
         let service = FMP4RecordingProtectionService(
             kasURL: URL(string: "https://platform.arkavo.net")!, kasPublicKeyPEM: try TestKASKeyPair().spkiPublicKeyPEM)
-        let archive = try await service.protectVideo(videoURL: movie)
+        let archive = try await service.protectVideo(videoURL: movie, profile: .legacyV2)
         let zip = try Archive(data: archive, accessMode: .read)
         var playlistData = Data()
         _ = try zip.extract(try #require(zip["video.m3u8"])) { playlistData.append($0) }
@@ -177,7 +177,7 @@ struct FMP4SegmentationTests {
         let movie = try await SyntheticMovie.make(in: dir, frames: 30, mediaTimeScale: 1_000_000_000)
         let service = FMP4RecordingProtectionService(
             kasURL: URL(string: "https://platform.arkavo.net")!, kasPublicKeyPEM: try TestKASKeyPair().spkiPublicKeyPEM)
-        _ = try await service.protectVideo(videoURL: movie)
+        _ = try await service.protectVideo(videoURL: movie, profile: .legacyV2)
     }
 
     /// The first sample's flags from a media segment's `trun` box.

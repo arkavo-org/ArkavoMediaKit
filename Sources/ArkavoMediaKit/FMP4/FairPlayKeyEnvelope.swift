@@ -151,12 +151,34 @@ public enum FairPlayKeyEnvelope {
     }
 
     /// Streaming-friendly internal builder taking precomputed base64 SHA-256 digests so callers need not hold
-    /// every media segment in RAM simultaneously. `assertions` go in the manifest, each bound with the DEK (`bind`).
+    /// every media segment in RAM simultaneously: `draft`, then `seal` without a device signature.
     static func build(
         componentKeys: [FairPlayComponentKey], iv: Data, policyJSON: Data,
         mediaDigests: [String: String], kasURL: URL, publicKey: MLKEM1024.PublicKey, kasKeyID: String? = nil,
         assertions: [TDFAssertion] = []
     ) throws -> Package {
+        try seal(draft(componentKeys: componentKeys, iv: iv, policyJSON: policyJSON, mediaDigests: mediaDigests),
+                 kasURL: kasURL, publicKey: publicKey, kasKeyID: kasKeyID, assertions: assertions)
+    }
+
+    /// A package before it has a DEK: the final policy, and the envelope to encrypt. It holds the media keys.
+    struct Draft {
+        /// The policy's exact bytes, whose base64 `seal` writes in the manifest.
+        let policyJSON: Data
+        fileprivate let envelope: [String: Any]
+
+        /// The payload's plaintext JSON.
+        func plaintext(deviceSignature: DeviceSignature?) throws -> Data {
+            var envelope = envelope
+            if let deviceSignature { envelope["deviceSignature"] = try deviceSignatureMember(deviceSignature) }
+            return try json(envelope)
+        }
+    }
+
+    /// The first half of building a package: everything the policy says.
+    static func draft(
+        componentKeys: [FairPlayComponentKey], iv: Data, policyJSON: Data, mediaDigests: [String: String]
+    ) throws -> Draft {
         guard iv.count == 16 else { throw Error.invalidIV }
         guard !mediaDigests.isEmpty, mediaDigests.count <= maximumFiles,
               mediaDigests.keys.allSatisfy(FairPlayPackage.isServed),
@@ -175,14 +197,22 @@ public enum FairPlayKeyEnvelope {
         policy["arkavo:mediaIVs"] = Dictionary(uniqueKeysWithValues: componentKeys.map {
             ($0.component.rawValue, iv.base64EncodedString())
         })
-        let encodedPolicy = try json(policy).base64EncodedString()
-        let envelope: [String: Any] = [
+        return Draft(policyJSON: try json(policy), envelope: [
             "profile": profile, "assetId": policyID, "contentKeyId": policyID,
             "tracks": componentKeys.map {
                 ["id": $0.component.rawValue, "key": $0.key.base64EncodedString(), "iv": iv.base64EncodedString()]
             }, "files": inventory,
-        ]
-        let plaintext = try json(envelope)
+        ])
+    }
+
+    /// The second half: encrypts the envelope, with `deviceSignature` in it when there is one, under a new DEK, and
+    /// writes the manifest. `assertions` go in the manifest, each bound with the DEK (`bind`).
+    static func seal(
+        _ draft: Draft, deviceSignature: DeviceSignature? = nil, kasURL: URL, publicKey: MLKEM1024.PublicKey,
+        kasKeyID: String? = nil, assertions: [TDFAssertion] = []
+    ) throws -> Package {
+        let encodedPolicy = draft.policyJSON.base64EncodedString()
+        let plaintext = try draft.plaintext(deviceSignature: deviceSignature)
         guard plaintext.count <= maximumPayloadSize - 28 else { throw Error.oversizedPayload }
         let dek = SymmetricKey(size: .bits256)
         let dekData = dek.withUnsafeBytes { Data($0) }

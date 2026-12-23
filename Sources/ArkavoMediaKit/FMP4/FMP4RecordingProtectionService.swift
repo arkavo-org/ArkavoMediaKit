@@ -46,8 +46,11 @@ public actor FMP4RecordingProtectionService {
     }
 
     /// Protect video content with fMP4/CBCS encryption for FairPlay streaming.
-    /// `.keyEnvelope` writes the OpenTDF 4.3 key-envelope profile; the compatibility default is profile v2
-    /// (ADR-0055 in arkavo-ios).
+    /// `.keyEnvelope`, the default, writes the OpenTDF 4.3 key-envelope profile; `.legacyV2` writes profile v2
+    /// (ADR-0055 in arkavo-ios), which was the default before.
+    ///
+    /// The video component holds every sample an `AVAssetReaderTrackOutput` without decoding returns, in its order, and
+    /// shows them all, those the source's edits hide included: see `RecordingVideoDigest`.
     ///
     /// The archive holds `manifest.json` and `master.m3u8`. For each component it holds the media playlist
     /// `<id>.m3u8`, the init segment `<id>-init.mp4` and the segments `<id>-segment<N>.m4s`. The components are
@@ -69,7 +72,8 @@ public actor FMP4RecordingProtectionService {
     ///     media keys and inventory in the payload entry `0.payload`, which the manifest's `payload.url` names.
     ///     Requires an envelope-aware KSM and player. Without `kasPublicKeyPEM`, it wraps the DEK to the license
     ///     service's envelope key from `<kasURL>/media/v1/envelope-key`, never to the platform KAS key, which the
-    ///     license service refuses for an envelope. `.legacyV2` preserves deployed playback.
+    ///     license service refuses for an envelope. `.legacyV2` is for viewers without key-envelope support, and must be
+    ///     asked for.
     ///   - kasKeyID: The `kid` written on the envelope KAO, by which the license service picks the unwrapping key.
     ///     It overrides the envelope key's own `kid` (the fetched one, or for `kasPublicKeyPEM` the id derived from
     ///     the key). `.legacyV2` ignores it.
@@ -78,22 +82,35 @@ public actor FMP4RecordingProtectionService {
     ///     `format` and a string statement `value`, none of them empty, and no `binding`. They are checked before any
     ///     other work, and take at most `FairPlayKeyEnvelope.maximumAssertionsSize` bytes. Empty: the manifest has no
     ///     `assertions`.
+    ///   - expectedVideoDigest: The `RecordingVideoDigest` of the video the caller checked. The samples are hashed as
+    ///     they are packaged, and another video, or one with several video tracks or formats, is refused.
+    ///   - deviceSignature: Signs the package with the caller's device, for `.keyEnvelope` only. It is called once, with
+    ///     the 32-byte SHA-256 of the final policy's bytes (those whose base64 is the manifest's
+    ///     `encryptionInformation.policy`), after `expectedVideoDigest` is checked and before the package has a DEK.
+    ///     What it returns goes in the encrypted envelope, as `deviceSignature`, for the license service alone. An error
+    ///     it throws ends the protection, as does cancelling the task meanwhile. Nil: the envelope has no such member.
     /// - Returns: The TDF ZIP archive.
     /// - Throws: `FMP4ProtectionError.packagingFailed` for more than 4,093 segments, an archive over 4,294,967,295
     ///   bytes (a ZIP without ZIP64), a source whose NAL unit lengths are not 4 bytes, or a video sample of more than 42
     ///   subsamples; `unsupportedAudio` for sound that cannot be made into an audio component covering the video,
     ///   rather than drop it. `FairPlayEnvelopeKeyError` when `.keyEnvelope` gets no usable envelope key, fetched or
     ///   given as `kasPublicKeyPEM`. `FairPlayKeyEnvelope.AssertionError` for `assertions` with another profile, or that
-    ///   the package cannot bind or hold.
+    ///   the package cannot bind or hold. `FairPlayKeyEnvelope.DeviceSignatureError` likewise for `deviceSignature`.
+    ///   `RecordingVideoDigest.Error` for a video that is not the one of `expectedVideoDigest`.
     public func protectVideo(
         videoURL: URL,
         policyJSON: Data? = nil,
-        profile: PackagingProfile = .legacyV2,
+        profile: PackagingProfile = .keyEnvelope,
         kasKeyID: String? = nil,
-        assertions: [TDFAssertion] = []
+        assertions: [TDFAssertion] = [],
+        expectedVideoDigest: Data? = nil,
+        deviceSignature: (@Sendable (_ policyDigest: Data) async throws -> FairPlayKeyEnvelope.DeviceSignature)? = nil
     ) async throws -> Data {
         guard assertions.isEmpty || profile == .keyEnvelope else {
             throw FairPlayKeyEnvelope.AssertionError.unsupportedProfile
+        }
+        guard deviceSignature == nil || profile == .keyEnvelope else {
+            throw FairPlayKeyEnvelope.DeviceSignatureError.unsupportedProfile
         }
         try FairPlayKeyEnvelope.checkAssertions(assertions)
         let policy = policyJSON ?? FairPlayPolicy.placeholderJSON()
@@ -117,6 +134,8 @@ public actor FMP4RecordingProtectionService {
         guard let videoTrack = tracks.first else {
             throw FMP4ProtectionError.noVideoTrack
         }
+        // Refuses several video tracks or formats, of which only the first would be packaged.
+        var videoDigest = try await expectedVideoDigest == nil ? nil : RecordingVideoDigest(asset: asset)
         let formatDescriptions = try await videoTrack.load(.formatDescriptions)
         guard let formatDesc = formatDescriptions.first else {
             throw FMP4ProtectionError.noFormatDescription
@@ -127,10 +146,11 @@ public actor FMP4RecordingProtectionService {
         let validatedTimescale = try Self.validateTimescale(rawTimescale)
         let timescale = rawTimescale
         let (trackSegments, totalSampleBytes) = try await videoTrack.load(.segments, .totalSampleDataLength)
-        guard let h264Params = extractParameterSets(from: formatDesc),
+        guard let h264Params = Self.extractParameterSets(from: formatDesc),
               let videoCodec = h264Params.sps.first.flatMap(FairPlayPackage.avc1Codec(sps:)) else {
             throw FMP4ProtectionError.noParameterSets
         }
+        print("📏 NAL length size from avcC: \(h264Params.nalLengthSize) bytes")
         try Self.checkParameterSets(sps: h264Params.sps, pps: h264Params.pps)
         // The init's avcC declares 4-byte NAL unit lengths, and the samples are written as the source has them.
         try Self.checkNALLengthSize(h264Params.nalLengthSize)
@@ -200,6 +220,8 @@ public actor FMP4RecordingProtectionService {
             // Copy via CMBlockBufferCopyDataBytes so non-contiguous CMBlockBuffers never cause heap over-reads
             let sampleData = try Self.copyBlockBufferData(dataBuffer)
             bytesRead += Int64(sampleData.count)
+            // The digest is of the bytes encrypted below, not of another copy.
+            try videoDigest?.update(with: sampleBuffer, bytes: sampleData)
 
             // Encrypt the sample using the actual NAL length size from the source video
             let encryptedResult = try encryptor.encryptVideoSample(sampleData, nalLengthSize: nalLengthSize,
@@ -241,19 +263,10 @@ public actor FMP4RecordingProtectionService {
             if firstDecodeTime == nil { firstDecodeTime = dts.isNumeric ? dts : (pts.isNumeric ? pts : nil) }
             let compositionTimeOffset = try Self.compositionTimeOffset(pts: pts, dts: dts, timescale: timescale)
 
-            // Check if sync sample
-            let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
-            var isSync = true
-            if let attachments = attachments as? [[CFString: Any]],
-               let first = attachments.first,
-               let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
-                isSync = !notSync
-            }
-
             samples.append(FMP4Writer.Sample(
                 data: encryptedResult.encryptedData,
                 duration: durationValue,
-                isSync: isSync,
+                isSync: Self.isSync(sampleBuffer),
                 compositionTimeOffset: compositionTimeOffset,
                 subsamples: encryptedResult.subsamples
             ))
@@ -274,6 +287,7 @@ public actor FMP4RecordingProtectionService {
             throw FMP4ProtectionError.readFailed(
                 "read \(bytesRead) of \(totalSampleBytes) sample bytes, to \(readEnd.seconds) s of \(mediaEnd.seconds) s")
         }
+        guard videoDigest?.finalize() == expectedVideoDigest else { throw RecordingVideoDigest.Error.mismatch }
         let videoEnd = Double(samples.reduce(UInt64(0)) { $0 + UInt64($1.duration) }) / Double(timescale)
         guard videoEnd > 0 else {
             throw FMP4ProtectionError.readFailed("the video has no duration")
@@ -396,9 +410,17 @@ public actor FMP4RecordingProtectionService {
             let mediaDigests = try Dictionary(uniqueKeysWithValues: entryNames.map {
                 ($0, try Self.sha256Base64(ofFileAt: tempDir.appendingPathComponent($0)))
             })
-            let envelope = try FairPlayKeyEnvelope.build(
-                componentKeys: componentKeys, iv: constantIV, policyJSON: policy,
-                mediaDigests: mediaDigests, kasURL: kasURL, publicKey: envelopeKey, kasKeyID: kid,
+            let draft = try FairPlayKeyEnvelope.draft(
+                componentKeys: componentKeys, iv: constantIV, policyJSON: policy, mediaDigests: mediaDigests)
+            // The device signs the final policy while there is no DEK yet.
+            var signature: FairPlayKeyEnvelope.DeviceSignature?
+            if let deviceSignature {
+                try Task.checkCancellation()
+                signature = try await deviceSignature(Data(SHA256.hash(data: draft.policyJSON)))
+                try Task.checkCancellation()
+            }
+            let envelope = try FairPlayKeyEnvelope.seal(
+                draft, deviceSignature: signature, kasURL: kasURL, publicKey: envelopeKey, kasKeyID: kid,
                 assertions: assertions)
             enhancedManifestData = envelope.manifest
             try envelope.payload.write(to: tempDir.appendingPathComponent(FairPlayKeyEnvelope.payloadName))
@@ -452,6 +474,14 @@ public actor FMP4RecordingProtectionService {
             throw FMP4ProtectionError.readFailed("CMBlockBufferCopyDataBytes failed (\(status))")
         }
         return data
+    }
+
+    /// Whether a sample is a sync sample, as one without the `NotSync` attachment is.
+    static func isSync(_ sampleBuffer: CMSampleBuffer) -> Bool {
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+        guard let first = (attachments as? [[CFString: Any]])?.first,
+              let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool else { return true }
+        return !notSync
     }
 
     static func validateDimensions(_ size: CGSize) throws -> (width: UInt16, height: UInt16) {
@@ -1107,13 +1137,13 @@ public actor FMP4RecordingProtectionService {
     // MARK: - Private Helpers
 
     /// Result of extracting H.264 parameters from format description
-    private struct H264Parameters {
+    struct H264Parameters {
         let sps: [Data]
         let pps: [Data]
         let nalLengthSize: Int  // 1, 2, or 4 bytes
     }
 
-    private func extractParameterSets(from formatDesc: CMFormatDescription) -> H264Parameters? {
+    static func extractParameterSets(from formatDesc: CMFormatDescription) -> H264Parameters? {
         guard let extensions = CMFormatDescriptionGetExtensions(formatDesc) as? [String: Any],
               let sampleDescriptionExtensions = extensions["SampleDescriptionExtensionAtoms"] as? [String: Any],
               let avcCData = sampleDescriptionExtensions["avcC"] as? Data
@@ -1131,7 +1161,6 @@ public actor FMP4RecordingProtectionService {
         // Values: 0 → 1 byte, 1 → 2 bytes, 3 → 4 bytes
         let lengthSizeMinusOne = Int(bytes[4] & 0x03)
         let nalLengthSize = lengthSizeMinusOne + 1
-        print("📏 NAL length size from avcC: \(nalLengthSize) bytes")
 
         var sps: [Data] = []
         var pps: [Data] = []

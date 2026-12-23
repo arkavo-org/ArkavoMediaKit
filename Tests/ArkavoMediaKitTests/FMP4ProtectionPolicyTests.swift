@@ -32,7 +32,7 @@ struct FMP4ProtectionPolicyTests {
         let movie = try await SyntheticMovie.make(in: dir, sound: sound)
         let service = FMP4RecordingProtectionService(kasURL: Self.kasURL, kasPublicKeyPEM: kas.spkiPublicKeyPEM)
         let (archive, output) = try await StdoutCapture.capture {
-            try await service.protectVideo(videoURL: movie, policyJSON: policyJSON)
+            try await service.protectVideo(videoURL: movie, policyJSON: policyJSON, profile: .legacyV2)
         }
         return (try entries(archive), kas, output)
     }
@@ -136,7 +136,7 @@ struct FMP4ProtectionPolicyTests {
         let service = FMP4RecordingProtectionService(
             kasURL: Self.kasURL, kasPublicKeyPEM: try TestKASKeyPair().spkiPublicKeyPEM)
         let error = await #expect(throws: FMP4ProtectionError.self) {
-            _ = try await service.protectVideo(videoURL: movie, policyJSON: Data(Self.tierPolicy.utf8))
+            _ = try await service.protectVideo(videoURL: movie, policyJSON: Data(Self.tierPolicy.utf8), profile: .legacyV2)
         }
         guard case .readFailed = error else {
             Issue.record("expected readFailed, got \(String(describing: error))")
@@ -156,7 +156,7 @@ struct FMP4ProtectionPolicyTests {
         let movie = try await SyntheticMovie.make(in: dir, frameTimes: times)
         let service = FMP4RecordingProtectionService(
             kasURL: Self.kasURL, kasPublicKeyPEM: try TestKASKeyPair().spkiPublicKeyPEM)
-        _ = try await service.protectVideo(videoURL: movie, policyJSON: Data(Self.tierPolicy.utf8))
+        _ = try await service.protectVideo(videoURL: movie, policyJSON: Data(Self.tierPolicy.utf8), profile: .legacyV2)
     }
 
     /// A paused recording holds one frame for the pause. When a truncated read
@@ -179,7 +179,7 @@ struct FMP4ProtectionPolicyTests {
             kasURL: Self.kasURL, kasPublicKeyPEM: try TestKASKeyPair().spkiPublicKeyPEM)
         for attempt in 1 ... 4 {
             let error = await #expect(throws: FMP4ProtectionError.self, "attempt \(attempt)") {
-                _ = try await service.protectVideo(videoURL: movie, policyJSON: Data(Self.tierPolicy.utf8))
+                _ = try await service.protectVideo(videoURL: movie, policyJSON: Data(Self.tierPolicy.utf8), profile: .legacyV2)
             }
             guard case .readFailed = error else {
                 Issue.record("attempt \(attempt): expected readFailed, got \(String(describing: error))")
