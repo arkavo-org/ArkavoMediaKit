@@ -47,14 +47,23 @@ public enum FairPlayKeyEnvelope {
         try payloadEntryName(in: object(manifestJSON))
     }
 
+    /// The package's TDF assertions, in order, each with its binding: empty when the manifest has no `assertions`.
+    ///
+    /// They are what the manifest says, not proof: only a holder of the DEK can verify a binding, and players have none.
+    /// - Throws: `AssertionError.malformedAssertions`, or `duplicateID` when an id is repeated.
+    public static func assertions(ofManifestJSON manifestJSON: Data) throws -> [TDFAssertion] {
+        try assertions(in: object(manifestJSON))
+    }
+
     /// Validate the public envelope shape before contacting a license service. This does not
     /// authenticate policy/root bindings: only the KSM can do that with the unwrapped DEK.
     /// `payload` is the bytes of the entry `payloadEntryName(ofManifestJSON:)` names.
     /// The key access object is `mlkem-wrapped` (a 1,638-byte `wrappedKey`), or `wrapped` for a package made
-    /// before the ML-KEM cutover.
+    /// before the ML-KEM cutover. `assertions` is optional; when present, `assertions(ofManifestJSON:)` must accept it.
     public static func validateManifest(_ manifestJSON: Data, payload: Data) throws {
         let manifest = try object(manifestJSON)
         _ = try payloadEntryName(in: manifest)
+        _ = try assertions(in: manifest)
         guard manifest["schemaVersion"] as? String == "4.3.0",
               let information = manifest["encryptionInformation"] as? [String: Any],
               information["type"] as? String == "split",
@@ -142,11 +151,34 @@ public enum FairPlayKeyEnvelope {
     }
 
     /// Streaming-friendly internal builder taking precomputed base64 SHA-256 digests so callers need not hold
-    /// every media segment in RAM simultaneously.
+    /// every media segment in RAM simultaneously: `draft`, then `seal` without a device signature.
     static func build(
         componentKeys: [FairPlayComponentKey], iv: Data, policyJSON: Data,
-        mediaDigests: [String: String], kasURL: URL, publicKey: MLKEM1024.PublicKey, kasKeyID: String? = nil
+        mediaDigests: [String: String], kasURL: URL, publicKey: MLKEM1024.PublicKey, kasKeyID: String? = nil,
+        assertions: [TDFAssertion] = []
     ) throws -> Package {
+        try seal(draft(componentKeys: componentKeys, iv: iv, policyJSON: policyJSON, mediaDigests: mediaDigests),
+                 kasURL: kasURL, publicKey: publicKey, kasKeyID: kasKeyID, assertions: assertions)
+    }
+
+    /// A package before it has a DEK: the final policy, and the envelope to encrypt. It holds the media keys.
+    struct Draft {
+        /// The policy's exact bytes, whose base64 `seal` writes in the manifest.
+        let policyJSON: Data
+        fileprivate let envelope: [String: Any]
+
+        /// The payload's plaintext JSON.
+        func plaintext(deviceSignature: DeviceSignature?) throws -> Data {
+            var envelope = envelope
+            if let deviceSignature { envelope["deviceSignature"] = try deviceSignatureMember(deviceSignature) }
+            return try json(envelope)
+        }
+    }
+
+    /// The first half of building a package: everything the policy says.
+    static func draft(
+        componentKeys: [FairPlayComponentKey], iv: Data, policyJSON: Data, mediaDigests: [String: String]
+    ) throws -> Draft {
         guard iv.count == 16 else { throw Error.invalidIV }
         guard !mediaDigests.isEmpty, mediaDigests.count <= maximumFiles,
               mediaDigests.keys.allSatisfy(FairPlayPackage.isServed),
@@ -165,14 +197,22 @@ public enum FairPlayKeyEnvelope {
         policy["arkavo:mediaIVs"] = Dictionary(uniqueKeysWithValues: componentKeys.map {
             ($0.component.rawValue, iv.base64EncodedString())
         })
-        let encodedPolicy = try json(policy).base64EncodedString()
-        let envelope: [String: Any] = [
+        return Draft(policyJSON: try json(policy), envelope: [
             "profile": profile, "assetId": policyID, "contentKeyId": policyID,
             "tracks": componentKeys.map {
                 ["id": $0.component.rawValue, "key": $0.key.base64EncodedString(), "iv": iv.base64EncodedString()]
             }, "files": inventory,
-        ]
-        let plaintext = try json(envelope)
+        ])
+    }
+
+    /// The second half: encrypts the envelope, with `deviceSignature` in it when there is one, under a new DEK, and
+    /// writes the manifest. `assertions` go in the manifest, each bound with the DEK (`bind`).
+    static func seal(
+        _ draft: Draft, deviceSignature: DeviceSignature? = nil, kasURL: URL, publicKey: MLKEM1024.PublicKey,
+        kasKeyID: String? = nil, assertions: [TDFAssertion] = []
+    ) throws -> Package {
+        let encodedPolicy = draft.policyJSON.base64EncodedString()
+        let plaintext = try draft.plaintext(deviceSignature: deviceSignature)
         guard plaintext.count <= maximumPayloadSize - 28 else { throw Error.oversizedPayload }
         let dek = SymmetricKey(size: .bits256)
         let dekData = dek.withUnsafeBytes { Data($0) }
@@ -188,7 +228,7 @@ public enum FairPlayKeyEnvelope {
             "policyBinding": ["alg": "HS256", "hash": FairPlayPolicy.binding(policyBase64: encodedPolicy, dek: dekData)],
         ]
         let root = Data(HMAC<SHA256>.authenticationCode(for: tag, using: dek)).base64EncodedString()
-        let manifest: [String: Any] = [
+        var manifest: [String: Any] = [
             "schemaVersion": "4.3.0",
             "payload": ["type": "reference", "url": payloadName, "protocol": "zip",
                         "isEncrypted": true, "mimeType": "application/json"],
@@ -203,7 +243,12 @@ public enum FairPlayKeyEnvelope {
                 ],
             ],
         ]
-        return Package(manifest: try json(manifest), payload: payload)
+        guard !assertions.isEmpty else { return Package(manifest: try json(manifest), payload: payload) }
+        // The aggregate hash of one segment is its hash: the tag.
+        manifest["assertions"] = try bind(assertions, aggregateHash: tag, dek: dek)
+        let manifestJSON = try json(manifest)
+        guard manifestJSON.count <= maximumManifestSize else { throw AssertionError.tooLarge }
+        return Package(manifest: manifestJSON, payload: payload)
     }
 
     private static func payloadEntryName(in manifest: [String: Any]) throws -> String {
@@ -224,7 +269,7 @@ public enum FairPlayKeyEnvelope {
         return object
     }
 
-    private static func json(_ object: [String: Any]) throws -> Data {
+    static func json(_ object: [String: Any]) throws -> Data {
         try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
     }
 }

@@ -53,6 +53,7 @@ let package = Package(
         .testTarget(
             name: "ArkavoMediaKitTests",
             dependencies: ["ArkavoMediaKit"],
+            resources: [.copy("Fixtures")],
             swiftSettings: sharedSwiftSettings
         ),
     ]
