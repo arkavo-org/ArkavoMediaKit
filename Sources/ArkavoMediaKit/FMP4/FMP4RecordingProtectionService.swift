@@ -26,6 +26,16 @@ public actor FMP4RecordingProtectionService {
     private let kasPublicKeyPEM: String?
     /// Fetches the license service's envelope key for `.keyEnvelope` when no PEM was given.
     private let envelopeKeyHTTP: any FairPlayHTTP
+    private let variables: Variables
+
+    /// What makes two packages of one input differ: the random values, and the time. Tests fix them to compare packages
+    /// byte for byte.
+    struct Variables: Sendable {
+        var contentKey: @Sendable (FairPlayComponent) throws -> Data = { _ in try CBCSEncryptor.generateContentKey() }
+        var constantIV: @Sendable () throws -> Data = { try CBCSEncryptor.generateConstantIV() }
+        var now: @Sendable () -> Date = { Date() }
+        var envelope = FairPlayKeyEnvelope.Randomness()
+    }
 
     /// - Parameters:
     ///   - kasURL: KAS server root, e.g. `https://platform.arkavo.net`; the key access object names it. When
@@ -39,10 +49,12 @@ public actor FMP4RecordingProtectionService {
     }
 
     /// `init(kasURL:kasPublicKeyPEM:)`, fetching the envelope key through `envelopeKeyHTTP`.
-    init(kasURL: URL, kasPublicKeyPEM: String?, envelopeKeyHTTP: any FairPlayHTTP) {
+    init(kasURL: URL, kasPublicKeyPEM: String?, envelopeKeyHTTP: any FairPlayHTTP,
+         variables: Variables = Variables()) {
         self.kasURL = kasURL
         self.kasPublicKeyPEM = kasPublicKeyPEM
         self.envelopeKeyHTTP = envelopeKeyHTTP
+        self.variables = variables
     }
 
     /// Protect video content with fMP4/CBCS encryption for FairPlay streaming.
@@ -162,9 +174,9 @@ public actor FMP4RecordingProtectionService {
 
         // 2. One independent 16-byte content key per component, and one constant IV for the package (ADR-0055 §3)
         print("🔑 Generating content encryption keys...")
-        let videoKey = try CBCSEncryptor.generateContentKey()
-        let audioKey = audioTracks.isEmpty ? nil : try CBCSEncryptor.generateContentKey()
-        let constantIV = try CBCSEncryptor.generateConstantIV()
+        let videoKey = try variables.contentKey(.video)
+        let audioKey = audioTracks.isEmpty ? nil : try variables.contentKey(.audio)
+        let constantIV = try variables.constantIV()
         // All-zero KID: FairPlay keys off the skd:// URI, not the KID, which is CENC bookkeeping only
         let keyID = Data(repeating: 0, count: 16)
         let componentKeys = [FairPlayComponentKey(component: .video, key: videoKey)]
@@ -195,7 +207,7 @@ public actor FMP4RecordingProtectionService {
         let videoWriter = FMP4Writer(
             tracks: [.h264Video(trackID: 1, width: videoWidth, height: videoHeight,
                                 timescale: validatedTimescale, sps: h264Params.sps, pps: h264Params.pps)],
-            encryption: encryptionConfig)
+            encryption: encryptionConfig, now: variables.now)
         let encryptor = CBCSEncryptor(key: videoKey, iv: constantIV)
         let nalLengthSize = h264Params.nalLengthSize
         // Protection starts after each slice header, measured from the stream's own parameter sets.
@@ -319,7 +331,8 @@ public actor FMP4RecordingProtectionService {
                 timeOffset: audioOffset, videoStart: Self.firstPresentation(of: samples, timescale: timescale),
                 videoEnd: Self.presentedEnd(of: samples, timescale: timescale), segmentStarts: segmentStarts)
         }
-        let audioWriter = sound.map { FMP4Writer(tracks: [$0.source.config], encryption: encryptionConfig) }
+        let now = variables.now
+        let audioWriter = sound.map { FMP4Writer(tracks: [$0.source.config], encryption: encryptionConfig, now: now) }
         // Each audio segment's packets and decode time: contiguous from segment to segment (ADR-0055 §4).
         let audioSegments = sound.map {
             Self.audioSegments($0.packets, sampleRate: $0.source.sampleRate, segmentStarts: segmentStarts)
@@ -421,7 +434,7 @@ public actor FMP4RecordingProtectionService {
             }
             let envelope = try FairPlayKeyEnvelope.seal(
                 draft, deviceSignature: signature, kasURL: kasURL, publicKey: envelopeKey, kasKeyID: kid,
-                assertions: assertions)
+                assertions: assertions, randomness: variables.envelope)
             enhancedManifestData = envelope.manifest
             try envelope.payload.write(to: tempDir.appendingPathComponent(FairPlayKeyEnvelope.payloadName))
             entryNames.append(FairPlayKeyEnvelope.payloadName)
@@ -1212,7 +1225,7 @@ public actor FMP4RecordingProtectionService {
             throw FMP4ProtectionError.manifestParsingFailed
         }
 
-        let protectedAtTimestamp = ISO8601DateFormatter().string(from: Date())
+        let protectedAtTimestamp = ISO8601DateFormatter().string(from: variables.now())
 
         // Create fMP4 metadata (unencrypted, just base64-encoded)
         let fmp4Meta: [String: Any] = [

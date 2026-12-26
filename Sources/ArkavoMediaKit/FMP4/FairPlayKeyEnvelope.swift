@@ -205,22 +205,32 @@ public enum FairPlayKeyEnvelope {
         ])
     }
 
+    /// What `seal` draws at random: the DEK, the payload's nonce and the encapsulation that wraps the DEK. Tests fix
+    /// them to compare two packages byte for byte.
+    struct Randomness: Sendable {
+        var dek: @Sendable () -> SymmetricKey = { SymmetricKey(size: .bits256) }
+        var nonce: @Sendable () throws -> AES.GCM.Nonce = { AES.GCM.Nonce() }
+        var wrap: @Sendable (_ dek: SymmetricKey, MLKEM1024.PublicKey) throws -> Data = {
+            try TDFCrypto.wrapSymmetricKeyWithMLKEM1024(publicKey: $1, symmetricKey: $0)
+        }
+    }
+
     /// The second half: encrypts the envelope, with `deviceSignature` in it when there is one, under a new DEK, and
     /// writes the manifest. `assertions` go in the manifest, each bound with the DEK (`bind`).
     static func seal(
         _ draft: Draft, deviceSignature: DeviceSignature? = nil, kasURL: URL, publicKey: MLKEM1024.PublicKey,
-        kasKeyID: String? = nil, assertions: [TDFAssertion] = []
+        kasKeyID: String? = nil, assertions: [TDFAssertion] = [], randomness: Randomness = Randomness()
     ) throws -> Package {
         let encodedPolicy = draft.policyJSON.base64EncodedString()
         let plaintext = try draft.plaintext(deviceSignature: deviceSignature)
         guard plaintext.count <= maximumPayloadSize - 28 else { throw Error.oversizedPayload }
-        let dek = SymmetricKey(size: .bits256)
+        let dek = randomness.dek()
         let dekData = dek.withUnsafeBytes { Data($0) }
-        let sealed = try AES.GCM.seal(plaintext, using: dek)
+        let sealed = try AES.GCM.seal(plaintext, using: dek, nonce: randomness.nonce())
         // CryptoKit's combined representation is nonce(12) || ciphertext || tag(16).
         let payload = sealed.combined!
         let tag = sealed.tag
-        let wrappedKey = try TDFCrypto.wrapSymmetricKeyWithMLKEM1024(publicKey: publicKey, symmetricKey: dek)
+        let wrappedKey = try randomness.wrap(dek, publicKey)
         let access: [String: Any] = [
             "type": keyAccessType, "protocol": "kas", "url": kasURL.absoluteString,
             "kid": kasKeyID ?? FairPlayEnvelopeKey.keyID(for: publicKey),

@@ -141,13 +141,20 @@ public final class FMP4Writer {
 
     private let tracks: [TrackConfig]
     private let encryption: EncryptionConfig?
+    /// The time the init segment states it was made at.
+    private let now: () -> Date
     private var sequenceNumber: UInt32 = 0
 
     // MARK: - Initialization
 
-    public init(tracks: [TrackConfig], encryption: EncryptionConfig? = nil) {
+    public convenience init(tracks: [TrackConfig], encryption: EncryptionConfig? = nil) {
+        self.init(tracks: tracks, encryption: encryption, now: { Date() })
+    }
+
+    init(tracks: [TrackConfig], encryption: EncryptionConfig?, now: @escaping () -> Date) {
         self.tracks = tracks
         self.encryption = encryption
+        self.now = now
     }
 
     // MARK: - Init Segment Generation
@@ -174,7 +181,7 @@ public final class FMP4Writer {
         let timescale = tracks.first?.timescale ?? 90000
         // One more than the highest track id: a single track need not be track 1.
         let mvhd = MovieHeaderBox(timescale: timescale, duration: 0,
-                                  nextTrackID: (tracks.map(\.trackID).max() ?? 0) + 1)
+                                  nextTrackID: (tracks.map(\.trackID).max() ?? 0) + 1, created: now())
         moov.append(mvhd)
 
         // trak for each track
@@ -219,7 +226,8 @@ public final class FMP4Writer {
             duration: 0,
             width: UInt32(track.width ?? 0),
             height: UInt32(track.height ?? 0),
-            isAudio: isAudio
+            isAudio: isAudio,
+            created: now()
         )
         trak.append(tkhd)
 
@@ -239,7 +247,7 @@ public final class FMP4Writer {
         var mdia = ContainerBox(type: .mdia)
 
         // mdhd
-        let mdhd = MediaHeaderBox(timescale: track.timescale, duration: 0)
+        let mdhd = MediaHeaderBox(timescale: track.timescale, duration: 0, created: now())
         mdia.append(mdhd)
 
         // hdlr
