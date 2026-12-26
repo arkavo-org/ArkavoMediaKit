@@ -137,6 +137,22 @@ public final class FMP4Writer {
         }
     }
 
+    /// What a `moof` says of a sample: everything but its bytes.
+    struct SampleDescription {
+        let size: Int
+        let duration: UInt32
+        let isSync: Bool
+        let compositionTimeOffset: Int32
+        let subsamples: [SubsampleEntry]?
+    }
+
+    /// `TrackFragment` without its samples' bytes.
+    struct FragmentDescription {
+        let trackID: UInt32
+        let samples: [SampleDescription]
+        let baseDecodeTime: UInt64
+    }
+
     // MARK: - Properties
 
     private let tracks: [TrackConfig]
@@ -373,6 +389,20 @@ public final class FMP4Writer {
     /// Generate a media segment (styp + moof + mdat) holding a fragment of each track: one `moof` with a `traf` per
     /// fragment, in order, and one `mdat` holding their samples in the same order.
     public func generateMediaSegment(fragments: [TrackFragment]) -> Data {
+        var data = mediaSegmentHeader(fragments: fragments.map { fragment in
+            FragmentDescription(trackID: fragment.trackID, samples: fragment.samples.map { sample in
+                SampleDescription(size: sample.data.count, duration: sample.duration, isSync: sample.isSync,
+                                  compositionTimeOffset: sample.compositionTimeOffset, subsamples: sample.subsamples)
+            }, baseDecodeTime: fragment.baseDecodeTime)
+        })
+        for fragment in fragments {
+            for sample in fragment.samples { data.append(sample.data) }
+        }
+        return data
+    }
+
+    /// The next media segment up to its samples' bytes, which follow it: `styp`, `moof` and the `mdat`'s header.
+    func mediaSegmentHeader(fragments: [FragmentDescription]) -> Data {
         sequenceNumber += 1
 
         var data = Data()
@@ -386,16 +416,19 @@ public final class FMP4Writer {
 
         data.append(generateMoof(fragments: fragments).serialize())
 
-        // mdat
-        let mdat = generateMdat(samples: fragments.flatMap(\.samples))
-        data.append(mdat.serialize())
-
+        data.append(RawDataBox.header(type: .mdat, payloadSize: Self.payloadSize(of: fragments)))
         return data
+    }
+
+    private static func payloadSize(of fragments: [FragmentDescription]) -> UInt64 {
+        fragments.reduce(UInt64(0)) { total, fragment in
+            total + fragment.samples.reduce(UInt64(0)) { $0 + UInt64($1.size) }
+        }
     }
 
     /// The `moof`: `mfhd`, then a `traf` per fragment. With default-base-is-moof set in each `tfhd`, every
     /// `trun` data_offset and `saio` offset counts from the first byte of the `moof` (ISO/IEC 14496-12).
-    private func generateMoof(fragments: [TrackFragment]) -> ContainerBox {
+    private func generateMoof(fragments: [FragmentDescription]) -> ContainerBox {
         let mfhd = MovieFragmentHeaderBox(sequenceNumber: sequenceNumber)
         let mfhdSize = mfhd.serialize().count
 
@@ -404,10 +437,7 @@ public final class FMP4Writer {
             generateTraf(fragment: fragment, dataOffsetBase: 0, trafOffset: 0).serialize().count
         }
         let moofSize = 8 + mfhdSize + trafSizes.reduce(0, +)
-        let mdatPayloadSize = fragments.reduce(UInt64(0)) { total, fragment in
-            total + fragment.samples.reduce(UInt64(0)) { $0 + UInt64($1.data.count) }
-        }
-        let mdatHeaderSize = ContainerBox.headerSize(forPayloadSize: mdatPayloadSize)
+        let mdatHeaderSize = ContainerBox.headerSize(forPayloadSize: Self.payloadSize(of: fragments))
 
         var moof = ContainerBox(type: .moof)
         moof.append(mfhd)
@@ -416,13 +446,13 @@ public final class FMP4Writer {
         for (fragment, size) in zip(fragments, trafSizes) {
             moof.append(generateTraf(fragment: fragment, dataOffsetBase: dataOffset, trafOffset: trafOffset))
             trafOffset += size
-            dataOffset += fragment.samples.reduce(0) { $0 + $1.data.count }
+            dataOffset += fragment.samples.reduce(0) { $0 + $1.size }
         }
         return moof
     }
 
     /// A `traf` that starts `trafOffset` bytes into its `moof`, whose samples start `dataOffsetBase` bytes into it.
-    private func generateTraf(fragment: TrackFragment, dataOffsetBase: Int, trafOffset: Int) -> ContainerBox {
+    private func generateTraf(fragment: FragmentDescription, dataOffsetBase: Int, trafOffset: Int) -> ContainerBox {
         let trackID = fragment.trackID, samples = fragment.samples, baseDecodeTime = fragment.baseDecodeTime
         var traf = ContainerBox(type: .traf)
 
@@ -453,10 +483,10 @@ public final class FMP4Writer {
 
         // trun
         let trunSamples = samples.map { sample in
-            precondition(sample.data.count <= Int(UInt32.max), "Sample size \(sample.data.count) exceeds UInt32.max")
+            precondition(sample.size <= Int(UInt32.max), "Sample size \(sample.size) exceeds UInt32.max")
             return TrackRunSample(
                 duration: sample.duration,
-                size: UInt32(sample.data.count),
+                size: UInt32(sample.size),
                 flags: sample.isSync ? TrackRunSample.syncFlags() : TrackRunSample.nonSyncFlags(),
                 compositionTimeOffset: sample.compositionTimeOffset
             )
@@ -510,7 +540,7 @@ public final class FMP4Writer {
         return traf
     }
 
-    private func generateEncryptionBoxes(samples: [Sample], sencDataOffset: Int = 0) -> (SampleEncryptionBox, SampleAuxiliaryInfoSizesBox, SampleAuxiliaryInfoOffsetsBox) {
+    private func generateEncryptionBoxes(samples: [SampleDescription], sencDataOffset: Int = 0) -> (SampleEncryptionBox, SampleAuxiliaryInfoSizesBox, SampleAuxiliaryInfoOffsetsBox) {
         // For CBCS with constant IV, we don't need per-sample IVs
         // Use actual subsample info from CBCSEncryptor if available
 
@@ -525,19 +555,19 @@ public final class FMP4Writer {
                 subsamples = actualSubsamples
             } else {
                 // Fallback: treat entire sample as protected (for unencrypted or unknown)
-                precondition(sample.data.count <= Int(UInt32.max), "Sample size \(sample.data.count) exceeds UInt32.max")
+                precondition(sample.size <= Int(UInt32.max), "Sample size \(sample.size) exceeds UInt32.max")
                 subsamples = [SubsampleEntry(
                     bytesOfClearData: 0,
-                    bytesOfProtectedData: UInt32(sample.data.count)
+                    bytesOfProtectedData: UInt32(sample.size)
                 )]
             }
 
             // CRITICAL ALIGNMENT VERIFICATION at write time
-            let sampleSize = sample.data.count
+            let sampleSize = sample.size
             let subsampleSum = subsamples.reduce(0) { $0 + Int($1.bytesOfClearData) + Int($1.bytesOfProtectedData) }
             if subsampleSum != sampleSize {
                 print("❌ [FMP4Writer] CRITICAL ALIGNMENT ERROR in sample \(sampleIdx):")
-                print("   sample.data.count = \(sampleSize)")
+                print("   sample size = \(sampleSize)")
                 print("   sum(subsamples) = \(subsampleSum)")
                 print("   Difference: \(abs(subsampleSum - sampleSize)) bytes")
                 print("   Subsamples: \(subsamples.map { "[\($0.bytesOfClearData)c/\($0.bytesOfProtectedData)p]" }.joined(separator: " "))")
@@ -595,14 +625,6 @@ public final class FMP4Writer {
         let saio = SampleAuxiliaryInfoOffsetsBox(offsets: [UInt64(sencDataOffset)])
 
         return (senc, saiz, saio)
-    }
-
-    private func generateMdat(samples: [Sample]) -> RawDataBox {
-        var mdatPayload = Data()
-        for sample in samples {
-            mdatPayload.append(sample.data)
-        }
-        return RawDataBox(type: .mdat, data: mdatPayload)
     }
 }
 

@@ -234,6 +234,22 @@ try await player.loadStream(
 player.play()
 ```
 
+## Protecting a recording to a file
+
+`protectVideo(videoURL:policyJSON:)` returns the whole archive as `Data`. Where memory is short, as on a phone, give a destination instead: the same bytes are written to a file, and memory does not grow with the recording's length.
+
+```swift
+try await service.protectVideo(videoURL: recording, to: destination, policyJSON: policy, progress: { fraction in
+    // Rises from 0 to 1. Not on the main actor, and the work waits for it: hand it over and return.
+    Task { @MainActor in model.fraction = fraction }
+})
+```
+
+- **Whole or not at all:** the archive is moved to `destination` when it is complete, in place of any file there. After an error or a cancelled task, that file is as it was.
+- **Free space:** about one archive and its longest segment, besides the recording itself. When the destination is on another volume than the temporary directory, one archive on each.
+- **Errors:** those of the method that returns `Data`, and `CocoaError` for a file that cannot be written, such as `.fileWriteOutOfSpace`.
+- Everything else, `expectedVideoDigest`, `assertions` and `deviceSignature` included, is as in that method.
+
 ## FairPlay package profile v2 (0.4.0)
 
 `FMP4RecordingProtectionService.protectVideo` now writes the [key-envelope profile](docs/fairplay-key-envelope.md) unless the caller names another. **This is a behaviour change:** the default was profile v2, which now takes `profile: .legacyV2`.

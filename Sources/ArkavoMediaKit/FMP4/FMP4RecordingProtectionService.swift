@@ -118,6 +118,88 @@ public actor FMP4RecordingProtectionService {
         expectedVideoDigest: Data? = nil,
         deviceSignature: (@Sendable (_ policyDigest: Data) async throws -> FairPlayKeyEnvelope.DeviceSignature)? = nil
     ) async throws -> Data {
+        try await package(
+            videoURL: videoURL, policyJSON: policyJSON, profile: profile, kasKeyID: kasKeyID, assertions: assertions,
+            expectedVideoDigest: expectedVideoDigest, deviceSignature: deviceSignature, progress: PackagingProgress(nil)
+        ) { files in
+            let archive = try Self.createTDFArchive(tempDir: files.directory, manifestData: files.manifest,
+                                                    entryNames: files.entryNames)
+            print("✅ fMP4 FairPlay protection complete: \(archive.count) bytes")
+            return archive
+        }
+    }
+
+    /// Protects a video as `protectVideo(videoURL:policyJSON:profile:kasKeyID:assertions:expectedVideoDigest:deviceSignature:)`
+    /// does, and writes the archive to a file. It accepts and refuses the same, and writes the bytes that would return.
+    ///
+    /// Its memory does not grow with the video's length or size: the samples are read, encrypted and written as they
+    /// come, and the archive is copied together from files. It takes free space for about one archive on the volume of
+    /// the temporary directory, and for the archive on the destination's; on one volume, about one archive and its
+    /// longest segment in all.
+    ///
+    /// Nothing is at `destinationURL` before the whole archive is: it is written elsewhere on the destination's volume
+    /// and then moved there, in place of any file that was there. When this throws, or its task is cancelled, that file
+    /// is as it was and nothing else is left behind. Cancelling stops the work within a sample or a mebibyte, with
+    /// `CancellationError`, or with what a key fetch or a device signer throws when it is cancelled.
+    ///
+    /// - Parameters:
+    ///   - destinationURL: Where the archive goes: a file URL in a directory that exists. A directory there is refused.
+    ///   - expectedVideoDigest: Checked before anything is written to the destination's volume and before the device
+    ///     signs, against the samples as they are packaged: the video is not read again for it.
+    ///   - progress: Called with the fraction of the work done, rising from 0 to 1, at most a few hundred times. 1 comes
+    ///     once, when the archive is in place. The calls are in order, never on the main actor, and the work waits for
+    ///     each, so return quickly. The fraction follows bytes and media time: it stands still while keys are
+    ///     fetched or the device signs.
+    /// - Throws: What the other method throws, and for files that cannot be written a `CocoaError`, such as
+    ///   `.fileWriteOutOfSpace` for a full disk, `.fileWriteNoPermission` or `.fileNoSuchFile`. A destination that can be
+    ///   seen to be impossible is refused before any other work.
+    public func protectVideo(
+        videoURL: URL,
+        to destinationURL: URL,
+        policyJSON: Data? = nil,
+        profile: PackagingProfile = .keyEnvelope,
+        kasKeyID: String? = nil,
+        assertions: [TDFAssertion] = [],
+        expectedVideoDigest: Data? = nil,
+        deviceSignature: (@Sendable (_ policyDigest: Data) async throws -> FairPlayKeyEnvelope.DeviceSignature)? = nil,
+        progress: (@Sendable (_ fraction: Double) -> Void)? = nil
+    ) async throws {
+        try ArchiveDestination.check(destinationURL)
+        let progress = PackagingProgress(progress)
+        try await package(
+            videoURL: videoURL, policyJSON: policyJSON, profile: profile, kasKeyID: kasKeyID, assertions: assertions,
+            expectedVideoDigest: expectedVideoDigest, deviceSignature: deviceSignature, progress: progress
+        ) { files in
+            let size = try Self.checkedArchiveSize(tempDir: files.directory, manifestData: files.manifest,
+                                                   entryNames: files.entryNames)
+            try ArchiveDestination.write(to: destinationURL) { file in
+                var written = 0
+                try Self.writeTDFArchive(tempDir: files.directory, manifestData: files.manifest,
+                                         entryNames: files.entryNames, removingEntries: true) { piece in
+                    try file.write(contentsOf: piece)
+                    written += piece.count
+                    progress.report(.archive, Double(written) / Double(size))
+                }
+            }
+            print("✅ fMP4 FairPlay protection complete: \(size) bytes")
+        }
+        progress.finish()
+    }
+
+    /// A package before it is an archive: the manifest, and the other entries, in order, as files of their names.
+    private struct PackageFiles {
+        let directory: URL
+        let manifest: Data
+        let entryNames: [String]
+    }
+
+    /// Packages a video into files, and makes the archive of them with `assemble`. The files are gone when it returns.
+    private func package<Archive>(
+        videoURL: URL, policyJSON: Data?, profile: PackagingProfile, kasKeyID: String?, assertions: [TDFAssertion],
+        expectedVideoDigest: Data?,
+        deviceSignature: (@Sendable (_ policyDigest: Data) async throws -> FairPlayKeyEnvelope.DeviceSignature)?,
+        progress: PackagingProgress, assemble: (PackageFiles) throws -> Archive
+    ) async throws -> Archive {
         guard assertions.isEmpty || profile == .keyEnvelope else {
             throw FairPlayKeyEnvelope.AssertionError.unsupportedProfile
         }
@@ -177,8 +259,6 @@ public actor FMP4RecordingProtectionService {
         let videoKey = try variables.contentKey(.video)
         let audioKey = audioTracks.isEmpty ? nil : try variables.contentKey(.audio)
         let constantIV = try variables.constantIV()
-        // All-zero KID: FairPlay keys off the skd:// URI, not the KID, which is CENC bookkeeping only
-        let keyID = Data(repeating: 0, count: 16)
         let componentKeys = [FairPlayComponentKey(component: .video, key: videoKey)]
             + (audioKey.map { [FairPlayComponentKey(component: .audio, key: $0)] } ?? [])
 
@@ -203,7 +283,7 @@ public actor FMP4RecordingProtectionService {
 
         // 4. The video component: one H.264 track, 1:9 pattern encrypted under the video key
         print("📦 Creating fMP4 writers with CBCS encryption...")
-        let encryptionConfig = FMP4Writer.EncryptionConfig(keyID: keyID, constantIV: constantIV)
+        let encryptionConfig = FMP4Writer.EncryptionConfig(keyID: Self.keyID, constantIV: constantIV)
         let videoWriter = FMP4Writer(
             tracks: [.h264Video(trackID: 1, width: videoWidth, height: videoHeight,
                                 timescale: validatedTimescale, sps: h264Params.sps, pps: h264Params.pps)],
@@ -221,13 +301,21 @@ public actor FMP4RecordingProtectionService {
             throw FMP4ProtectionError.readFailed(reader.error?.localizedDescription ?? "reader did not start")
         }
 
-        var samples: [FMP4Writer.Sample] = []
+        defer { reader.cancelReading() }
+
+        // Each segment is written as soon as it closes, at a sync sample about 6 seconds after the one it opens on.
+        var videoFiles = SegmentFiles(.video, writer: videoWriter, in: tempDir)
+        var segmenter = Segmenter(targetDuration: UInt64(timescale) * 6)  // not Int32 6 * timescale: overflows past 357,913,941
+        var timeline = VideoTimeline(timescale: timescale)
         var bytesRead: Int64 = 0
         var readEnd = CMTime.zero  // latest presentation end among the samples read
         var firstDecodeTime: CMTime?  // the first sample's, where the package's timeline starts
 
-        while let sampleBuffer = output.copyNextSampleBuffer() {
-            guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
+        // A sample's buffers are freed before the next one is read.
+        while try autoreleasepool(invoking: {
+            try Task.checkCancellation()
+            guard let sampleBuffer = output.copyNextSampleBuffer() else { return false }
+            guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return true }
 
             // Copy via CMBlockBufferCopyDataBytes so non-contiguous CMBlockBuffers never cause heap over-reads
             let sampleData = try Self.copyBlockBufferData(dataBuffer)
@@ -247,11 +335,11 @@ public actor FMP4RecordingProtectionService {
             let totalProtected = encryptedResult.subsamples.reduce(0) { $0 + Int($1.bytesOfProtectedData) }
             let subsampleSum = totalClear + totalProtected
 
-            if samples.count < 5 || subsampleSum != encryptedSize {
+            if timeline.sampleCount < 5 || subsampleSum != encryptedSize {
                 // Log first few samples and any misalignments
                 let aligned = subsampleSum == encryptedSize
                 let prefix = aligned ? "✅" : "❌ MISMATCH"
-                print("\(prefix) [Sample \(samples.count)] Alignment check:")
+                print("\(prefix) [Sample \(timeline.sampleCount)] Alignment check:")
                 print("   Original size: \(originalSize)")
                 print("   Encrypted size: \(encryptedSize)")
                 print("   Subsamples (\(encryptedResult.subsamples.count)): \(encryptedResult.subsamples.map { "[\($0.bytesOfClearData)c/\($0.bytesOfProtectedData)p]" }.joined(separator: " "))")
@@ -275,19 +363,21 @@ public actor FMP4RecordingProtectionService {
             if firstDecodeTime == nil { firstDecodeTime = dts.isNumeric ? dts : (pts.isNumeric ? pts : nil) }
             let compositionTimeOffset = try Self.compositionTimeOffset(pts: pts, dts: dts, timescale: timescale)
 
-            samples.append(FMP4Writer.Sample(
-                data: encryptedResult.encryptedData,
-                duration: durationValue,
-                isSync: Self.isSync(sampleBuffer),
-                compositionTimeOffset: compositionTimeOffset,
-                subsamples: encryptedResult.subsamples
-            ))
-        }
+            let isSync = Self.isSync(sampleBuffer)
+            for count in segmenter.add(SegmentSample(duration: durationValue, isSync: isSync)) {
+                try videoFiles.closeSegment(of: count)
+            }
+            try videoFiles.append(encryptedResult.encryptedData, duration: durationValue, isSync: isSync,
+                                  compositionTimeOffset: compositionTimeOffset, subsamples: encryptedResult.subsamples)
+            timeline.add(duration: durationValue, compositionTimeOffset: compositionTimeOffset)
+            progress.report(.video, Double(bytesRead) / Double(max(totalSampleBytes, 1)))
+            return true
+        }) {}
         // copyNextSampleBuffer() returns nil on failure as well as at the end.
         guard reader.status == .completed else {
             throw FMP4ProtectionError.readFailed(reader.error?.localizedDescription ?? "reader status \(reader.status.rawValue)")
         }
-        guard !samples.isEmpty else {
+        guard timeline.sampleCount > 0 else {
             throw FMP4ProtectionError.readFailed("no video samples")
         }
         // On a truncated file the reader can also finish .completed short of the end.
@@ -300,19 +390,18 @@ public actor FMP4RecordingProtectionService {
                 "read \(bytesRead) of \(totalSampleBytes) sample bytes, to \(readEnd.seconds) s of \(mediaEnd.seconds) s")
         }
         guard videoDigest?.finalize() == expectedVideoDigest else { throw RecordingVideoDigest.Error.mismatch }
-        let videoEnd = Double(samples.reduce(UInt64(0)) { $0 + UInt64($1.duration) }) / Double(timescale)
-        guard videoEnd > 0 else {
+        guard timeline.decodeEnd > 0 else {
             throw FMP4ProtectionError.readFailed("the video has no duration")
         }
+        try videoFiles.closeSegment()
 
-        // 5. Segment ranges, each opening on a sync sample (about 6 seconds each)
-        let ranges = Self.segmentRanges(
-            for: samples.map { SegmentSample(duration: $0.duration, isSync: $0.isSync) },
-            targetDuration: UInt64(timescale) * 6  // not Int32 6 * timescale: overflows past 357,913,941
-        )
-        try Self.checkSegmentCount(ranges.count)
-        let segmentStarts = ranges.map { range in
-            Double(samples[..<range.lowerBound].reduce(UInt64(0)) { $0 + UInt64($1.duration) }) / Double(timescale)
+        // 5. What every component's segments share: segment N of each names the video's segment N
+        try Self.checkSegmentCount(videoFiles.sizes.count)
+        let durations = videoFiles.durations.map { Double($0) / Double(timescale) }
+        var segmentStart: UInt64 = 0
+        let segmentStarts = videoFiles.durations.map { duration in
+            defer { segmentStart += duration }
+            return Double(segmentStart) / Double(timescale)
         }
 
         // 6. The audio component: the sound as one AAC-LC track, whole-block full-sample encrypted under the audio
@@ -321,89 +410,44 @@ public actor FMP4RecordingProtectionService {
         // presented frame (after time 0 for a B-frame stream) to the end of the last (after the last decode ends, for a
         // B-frame stream), so every segment holds audio. EXTINF, the segments and FRAME-RATE stay on the decode
         // durations.
-        var sound: (source: AudioSource, packets: [(sample: FMP4Writer.Sample, time: Double)])?
+        var audio: AudioComponent?
         if let audioKey {
             let audioOffset = Self.audioTimeOffset(videoPresentationOffset: Self.presentationOffset(of: trackSegments),
                                                    firstVideoDecodeTime: firstDecodeTime?.seconds ?? 0)
-            sound = try await Self.coveringAudio(
-                of: asset, tracks: audioTracks, mixingIn: tempDir,
-                encryptor: CBCSEncryptor(key: audioKey, iv: constantIV),
-                timeOffset: audioOffset, videoStart: Self.firstPresentation(of: samples, timescale: timescale),
-                videoEnd: Self.presentedEnd(of: samples, timescale: timescale), segmentStarts: segmentStarts)
-        }
-        let now = variables.now
-        let audioWriter = sound.map { FMP4Writer(tracks: [$0.source.config], encryption: encryptionConfig, now: now) }
-        // Each audio segment's packets and decode time: contiguous from segment to segment (ADR-0055 §4).
-        let audioSegments = sound.map {
-            Self.audioSegments($0.packets, sampleRate: $0.source.sampleRate, segmentStarts: segmentStarts)
+            audio = try await Self.packageAudio(
+                of: asset, tracks: audioTracks, into: tempDir, key: audioKey, iv: constantIV, now: variables.now,
+                timeOffset: audioOffset,
+                covering: VideoSpan(start: timeline.firstPresentation, end: timeline.presentedEnd,
+                                    segmentStarts: segmentStarts),
+                progress: progress)
         }
 
-        // 7. Each component's init segment and media segments: segment N of each names the video's segment N
+        // 7. Each component's init segment
         print("📝 Generating init segments...")
         try videoWriter.generateInitSegment().write(to: tempDir.appendingPathComponent(FairPlayPackage.initName(.video)))
-        try audioWriter?.generateInitSegment().write(to: tempDir.appendingPathComponent(FairPlayPackage.initName(.audio)))
-
-        print("📼 Generating media segments...")
-        var durations: [Double] = []
-        var videoBytes: [Int] = [], audioBytes: [Int] = []  // each component's segment sizes
-        var baseDecodeTime: UInt64 = 0
-
-        for (segmentIndex, range) in ranges.enumerated() {
-            let segmentSamples = Array(samples[range])
-            let segmentDuration = segmentSamples.reduce(UInt64(0)) { $0 + UInt64($1.duration) }
-            let videoSegment = videoWriter.generateMediaSegment(fragments: [
-                FMP4Writer.TrackFragment(trackID: 1, samples: segmentSamples, baseDecodeTime: baseDecodeTime),
-            ])
-            try videoSegment.write(
-                to: tempDir.appendingPathComponent(FairPlayPackage.segmentName(.video, index: segmentIndex)))
-            videoBytes.append(videoSegment.count)
-            if let sound, let audioWriter, let audioSegments {
-                let packets = sound.packets[audioSegments.ranges[segmentIndex]]
-                guard !packets.isEmpty else {
-                    // coveringAudio checked every segment: never write components of unequal segments.
-                    throw FMP4ProtectionError.unsupportedAudio("audio segment \(segmentIndex) has no packets")
-                }
-                let audioSegment = audioWriter.generateMediaSegment(fragments: [
-                    FMP4Writer.TrackFragment(trackID: 1, samples: packets.map(\.sample),
-                                             baseDecodeTime: audioSegments.decodeTimes[segmentIndex]),
-                ])
-                try audioSegment.write(
-                    to: tempDir.appendingPathComponent(FairPlayPackage.segmentName(.audio, index: segmentIndex)))
-                audioBytes.append(audioSegment.count)
-            }
-            durations.append(Double(segmentDuration) / Double(timescale))
-            baseDecodeTime += segmentDuration
-        }
-
+        try audio?.initSegment.write(to: tempDir.appendingPathComponent(FairPlayPackage.initName(.audio)))
         print("   Created \(durations.count) segments per component")
-
-        // Release in-memory sample buffers now that all segments are written to tempDir to avoid RAM amplification
-        let videoSampleCount = samples.count
-        let audioChannels = sound?.source.channels
-        let hasSound = sound != nil
-        samples.removeAll(keepingCapacity: false)
-        sound = nil
 
         // 8. The playlists: one media playlist per component, each with the video's EXTINF values and target duration,
         // and the master playlist (ADR-0055 §4)
         print("📋 Generating HLS playlists...")
-        let components: [FairPlayComponent] = !hasSound ? [.video] : [.video, .audio]
+        let components: [FairPlayComponent] = audio == nil ? [.video] : [.video, .audio]
         let targetDuration = Self.targetDuration(forSegmentDurations: durations)
         for component in components {
             let playlist = FairPlayPackage.mediaPlaylist(component: component, policyUUID: contentKeyID, iv: constantIV,
                                                          durations: durations, targetDuration: targetDuration)
             try Data(playlist.utf8).write(to: tempDir.appendingPathComponent(FairPlayPackage.playlistName(component)))
         }
-        let bandwidth = FairPlayPackage.bandwidth(segmentBytes: !hasSound ? [videoBytes] : [videoBytes, audioBytes],
-                                                  durations: durations)
+        let bandwidth = FairPlayPackage.bandwidth(
+            segmentBytes: [videoFiles.sizes] + (audio.map { [$0.segmentSizes] } ?? []), durations: durations)
         guard let master = FairPlayPackage.masterPlaylist(FairPlayPackage.MasterPlaylist(
             bandwidth: bandwidth.peak,
             averageBandwidth: bandwidth.average,
             videoCodec: videoCodec,
             width: Int(videoWidth),
             height: Int(videoHeight),
-            frameRate: Double(videoSampleCount) / videoEnd,
-            audioChannels: audioChannels
+            frameRate: Double(timeline.sampleCount) / (Double(timeline.decodeEnd) / Double(timescale)),
+            audioChannels: audio?.channels
         )) else {
             // passThrough admitted only channel counts the master playlist states.
             throw FMP4ProtectionError.packagingFailed("the master playlist cannot state the audio's channel count")
@@ -420,8 +464,9 @@ public actor FMP4RecordingProtectionService {
         switch wrappingKey {
         case let .envelope(envelopeKey, kid):
             // Stream-hash each media file from disk instead of loading the entire video into RAM
-            let mediaDigests = try Dictionary(uniqueKeysWithValues: entryNames.map {
-                ($0, try Self.sha256Base64(ofFileAt: tempDir.appendingPathComponent($0)))
+            let mediaDigests = try Dictionary(uniqueKeysWithValues: entryNames.enumerated().map { index, name in
+                progress.report(.digests, Double(index) / Double(entryNames.count))
+                return (name, try Self.sha256Base64(ofFileAt: tempDir.appendingPathComponent(name)))
             })
             let draft = try FairPlayKeyEnvelope.draft(
                 componentKeys: componentKeys, iv: constantIV, policyJSON: policy, mediaDigests: mediaDigests)
@@ -445,12 +490,11 @@ public actor FMP4RecordingProtectionService {
                 to: manifestBuilder.serializeManifest(manifest), policyID: contentKeyID,
                 playlistFilename: FairPlayPackage.masterPlaylistName)
         }
-        let archive = try Self.createTDFArchive(tempDir: tempDir, manifestData: enhancedManifestData,
-                                                entryNames: entryNames)
-
-        print("✅ fMP4 FairPlay protection complete: \(archive.count) bytes")
-        return archive
+        return try assemble(PackageFiles(directory: tempDir, manifest: enhancedManifestData, entryNames: entryNames))
     }
+
+    /// All-zero KID: FairPlay keys off the skd:// URI, not the KID, which is CENC bookkeeping only.
+    private static let keyID = Data(repeating: 0, count: 16)
 
     // MARK: - Safe Sample Buffer, Timing, and Dimension Helpers
 
@@ -556,14 +600,12 @@ public actor FMP4RecordingProtectionService {
         return exact
     }
 
-    /// Streams a file in 64 KiB chunks to compute its base64 SHA-256 digest without buffering the whole file in RAM.
+    /// Streams a file in pieces to compute its base64 SHA-256 digest without buffering the whole file in RAM.
     private static func sha256Base64(ofFileAt url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
-            hasher.update(data: chunk)
-        }
+        try handle.forEachPiece { hasher.update(data: $0) }
         return Data(hasher.finalize()).base64EncodedString()
     }
 
@@ -597,61 +639,56 @@ public actor FMP4RecordingProtectionService {
         return edit.timeMapping.target.start.seconds - edit.timeMapping.source.start.seconds
     }
 
-    /// Where the package presents its first frame, in seconds on its timeline: the earliest decode time plus
-    /// composition offset, with the decode times laid end to end from 0 as the segments place them. Never before 0. A
-    /// B-frame stream presents its first frame after its first decode (two frames later in the device spike's source).
-    static func firstPresentation(of samples: [FMP4Writer.Sample], timescale: CMTimeScale) -> Double {
-        guard !samples.isEmpty, timescale > 0 else { return 0 }
-        var decodeTime: Int64 = 0, earliest = Int64.max
-        for sample in samples {
-            earliest = min(earliest, decodeTime + Int64(sample.compositionTimeOffset))
-            decodeTime += Int64(sample.duration)
+    /// The video's samples on the package's timeline, laid end to end from 0 in decode order as the segments place them.
+    struct VideoTimeline {
+        let timescale: CMTimeScale
+        private(set) var sampleCount = 0
+        /// Where the last sample's decode duration ends, in the timescale.
+        private(set) var decodeEnd: Int64 = 0
+        private var earliest = Int64.max, latest = Int64.min
+
+        init(timescale: CMTimeScale) { self.timescale = timescale }
+
+        mutating func add(duration: UInt32, compositionTimeOffset: Int32) {
+            sampleCount += 1
+            earliest = min(earliest, decodeEnd + Int64(compositionTimeOffset))
+            latest = max(latest, decodeEnd + Int64(compositionTimeOffset) + Int64(duration))
+            decodeEnd += Int64(duration)
         }
-        return Double(max(earliest, 0)) / Double(timescale)
-    }
 
-    /// Where the package stops presenting video, in seconds on its timeline: the latest decode time plus composition
-    /// offset plus duration, with the decode times laid end to end from 0 as the segments place them. A B-frame stream
-    /// presents its last frame after its last decode ends; without reordering this is the decode durations' sum. The
-    /// audio covers to here; EXTINF stays on the decode durations.
-    static func presentedEnd(of samples: [FMP4Writer.Sample], timescale: CMTimeScale) -> Double {
-        guard !samples.isEmpty, timescale > 0 else { return 0 }
-        var decodeTime: Int64 = 0, latest = Int64.min
-        for sample in samples {
-            latest = max(latest, decodeTime + Int64(sample.compositionTimeOffset) + Int64(sample.duration))
-            decodeTime += Int64(sample.duration)
+        /// Where the package presents its first frame, in seconds: the earliest decode time plus composition offset.
+        /// Never before 0. A B-frame stream presents its first frame after its first decode (two frames later in the
+        /// device spike's source).
+        var firstPresentation: Double {
+            sampleCount > 0 && timescale > 0 ? Double(max(earliest, 0)) / Double(timescale) : 0
         }
-        return Double(max(latest, 0)) / Double(timescale)
-    }
 
-    /// The packets of the package's span: those that end after its start and that the segments emit before `end` (the
-    /// video's presented end), the first moved to no earlier than 0. A packet is cut by where it is emitted
-    /// (`laidTimes`), not by its own time: moving the first to 0 moves every later one by as much.
-    static func trim(_ packets: [(sample: FMP4Writer.Sample, time: Double)], sampleRate: UInt32,
-                     to end: Double) -> [(sample: FMP4Writer.Sample, time: Double)] {
-        guard sampleRate > 0 else { return [] }
-        let started = packets
-            .filter { $0.time + Double($0.sample.duration) / Double(sampleRate) > 0 }
-            .map { (sample: $0.sample, time: max($0.time, 0)) }
-        return zip(started, laidTimes(started, sampleRate: sampleRate)).filter { $0.1 < end }.map(\.0)
-    }
-
-    /// Where the segments emit each packet, in seconds on the package's timeline: laid end to end from the first
-    /// packet's time (never before 0), at the sample rate, as `audioDecodeTimes` writes them (ADR-0055 §4's contiguous
-    /// decode times). A packet's own time may differ from it by jitter, or by moving the first packet to 0.
-    static func laidTimes(_ packets: [(sample: FMP4Writer.Sample, time: Double)], sampleRate: UInt32) -> [Double] {
-        guard let first = packets.first, sampleRate > 0 else { return [] }
-        let rate = Double(sampleRate)
-        var tick = UInt64((max(first.time, 0) * rate).rounded())
-        return packets.map { packet in
-            defer { tick += UInt64(packet.sample.duration) }
-            return Double(tick) / rate
+        /// Where the package stops presenting video, in seconds: the latest decode time plus composition offset plus
+        /// duration. A B-frame stream presents its last frame after its last decode ends; without reordering this is
+        /// the decode durations' sum. The audio covers to here; EXTINF stays on the decode durations.
+        var presentedEnd: Double {
+            sampleCount > 0 && timescale > 0 ? Double(max(latest, 0)) / Double(timescale) : 0
         }
     }
 
-    /// The source's sound as one AAC-LC track, encrypted, placed on the package's timeline and cut to the video's
-    /// span, covering that span (`covers`) from the first presented frame (`videoStart`) to the end of the last
-    /// (`videoEnd`, `presentedEnd`).
+    /// What the audio must cover of the video, in seconds on the package's timeline.
+    struct VideoSpan {
+        /// Where the package presents its first frame, and where it stops presenting its last.
+        let start: Double, end: Double
+        /// Where each video segment starts, the first at 0.
+        let segmentStarts: [Double]
+    }
+
+    /// The audio component, its media segments written: the rest of what the package says of it.
+    struct AudioComponent {
+        let initSegment: Data
+        /// Each segment's size in bytes.
+        let segmentSizes: [Int]
+        let channels: Int
+    }
+
+    /// Writes the audio component's media segments into `directory`: the source's sound as one AAC-LC track, encrypted,
+    /// placed on the package's timeline and cut to the video's span, which it covers (`AudioPlacer.coversVideo`).
     ///
     /// One AAC-LC track that covers it is packaged as it is. Anything else is mixed and encoded once, as AAC-LC, with
     /// silence where there is no sound, into `directory`:
@@ -666,22 +703,29 @@ public actor FMP4RecordingProtectionService {
     /// contiguous (ADR-0055 §4), and sound is never dropped.
     /// - Throws: `unsupportedAudio` when the mix is not AAC-LC of a supported channel count, or even the mix does not
     ///   cover the video.
-    static func coveringAudio(of asset: AVURLAsset, tracks: [AVAssetTrack], mixingIn directory: URL,
-                              encryptor: CBCSEncryptor, timeOffset: Double, videoStart: Double, videoEnd: Double,
-                              segmentStarts: [Double]) async throws
-        -> (source: AudioSource, packets: [(sample: FMP4Writer.Sample, time: Double)]) {
-        if tracks.count == 1, let source = try await passThrough(tracks[0], of: asset) {
-            let packets = trim(try readAudio(source, encryptor: encryptor, timeOffset: timeOffset),
-                               sampleRate: source.sampleRate, to: videoEnd)
-            if covers(packets, sampleRate: source.sampleRate, segmentStarts: segmentStarts, start: videoStart,
-                      end: videoEnd) {
-                return (source, packets)
-            }
+    private static func packageAudio(
+        of asset: AVURLAsset, tracks: [AVAssetTrack], into directory: URL, key: Data, iv: Data,
+        now: @escaping @Sendable () -> Date, timeOffset: Double, covering video: VideoSpan, progress: PackagingProgress
+    ) async throws -> AudioComponent {
+        /// The component of `source`'s packets, or nil when they do not cover the video. What it wrote is then replaced:
+        /// segments that do cover it are as many.
+        func component(of source: AudioSource, timeOffset: Double) throws -> AudioComponent? {
+            let writer = FMP4Writer(tracks: [source.config], encryption: .init(keyID: keyID, constantIV: iv), now: now)
+            guard let sizes = try writeAudioSegments(
+                of: source, writer: writer, into: directory, encryptor: CBCSEncryptor(key: key, iv: iv),
+                timeOffset: timeOffset, covering: video, progress: progress) else { return nil }
+            return AudioComponent(initSegment: writer.generateInitSegment(), segmentSizes: sizes,
+                                  channels: source.channels)
+        }
+        if tracks.count == 1, let source = try await passThrough(tracks[0], of: asset),
+           let component = try component(of: source, timeOffset: timeOffset) {
+            return component
         }
         // The mix is on the source's timeline, where package time t is at t less the offset.
         let mixed = try await mix(tracks, of: asset, into: directory.appendingPathComponent("audio.m4a"),
-                                  from: CMTime(seconds: videoStart - timeOffset, preferredTimescale: 48_000),
-                                  through: CMTime(seconds: videoEnd - timeOffset, preferredTimescale: 48_000))
+                                  from: CMTime(seconds: video.start - timeOffset, preferredTimescale: 48_000),
+                                  through: CMTime(seconds: video.end - timeOffset, preferredTimescale: 48_000),
+                                  progress: progress)
         let mixedAsset = AVURLAsset(url: mixed.url)
         guard let track = try await mixedAsset.loadTracks(withMediaType: .audio).first,
               let source = try await passThrough(track, of: mixedAsset) else {
@@ -689,58 +733,103 @@ public actor FMP4RecordingProtectionService {
                 "mixing the audio did not produce AAC-LC with a channel count a playlist may state")
         }
         // The mix's time 0 is its origin on the source's timeline.
-        let packets = trim(try readAudio(source, encryptor: encryptor, timeOffset: timeOffset + mixed.origin.seconds),
-                           sampleRate: source.sampleRate, to: videoEnd)
-        guard covers(packets, sampleRate: source.sampleRate, segmentStarts: segmentStarts, start: videoStart,
-                     end: videoEnd) else {
+        guard let component = try component(of: source, timeOffset: timeOffset + mixed.origin.seconds) else {
             throw FMP4ProtectionError.unsupportedAudio("the mixed audio does not cover the video")
         }
-        return (source, packets)
+        return component
     }
 
-    /// Whether placed packets cover the video's span on the package's timeline, from `start` (where it presents its
-    /// first frame) to `end` (where it presents its last), measured where the segments emit them (`laidTimes`)
-    /// (ADR-0055 §4):
-    /// - the first packet starts within its own duration of `start` (sound may start before it), and the last ends
-    ///   within its own duration of `end`;
-    /// - every packet is emitted within its own duration of its own time: jitter is absorbed, and a gap or an overlap
-    ///   longer than that is not contiguous;
-    /// - every segment from `segmentStarts` emits at least one packet.
-    static func covers(_ packets: [(sample: FMP4Writer.Sample, time: Double)], sampleRate: UInt32,
-                       segmentStarts: [Double], start: Double, end: Double) -> Bool {
-        guard let first = packets.first, let last = packets.last, sampleRate > 0 else { return false }
-        let rate = Double(sampleRate)
-        let laid = laidTimes(packets, sampleRate: sampleRate)
-        guard let firstLaid = laid.first, let lastLaid = laid.last,
-              firstLaid <= max(start, 0) + Double(first.sample.duration) / rate,
-              lastLaid + 2 * Double(last.sample.duration) / rate >= end else { return false }
-        for (packet, emitted) in zip(packets, laid)
-        where abs(packet.time - emitted) > Double(packet.sample.duration) / rate {
-            return false
+    /// Writes `source`'s packets as the audio component's media segments, each encrypted, segment by segment.
+    /// - Returns: Each segment's size in bytes, or nil when the packets do not cover the video.
+    private static func writeAudioSegments(
+        of source: AudioSource, writer: FMP4Writer, into directory: URL, encryptor: CBCSEncryptor, timeOffset: Double,
+        covering video: VideoSpan, progress: PackagingProgress
+    ) throws -> [Int]? {
+        var placer = AudioPlacer(sampleRate: source.sampleRate, video: video)
+        var files: SegmentFiles?
+        var openSegment = 0
+        // Every packet is read, those past the video's end or a gap included: a track that cannot be read is refused.
+        try forEachPacket(of: source, timeOffset: timeOffset) { packet, duration, time in
+            guard let place = placer.place(duration: duration, at: time), placer.mayCoverVideo else { return }
+            if files == nil {
+                files = SegmentFiles(.audio, writer: writer, in: directory, decodeTime: place.decodeTime)
+            }
+            if place.segment > openSegment {
+                try files?.closeSegment()
+                openSegment = place.segment
+            }
+            try files?.append(encryptor.encryptAudioSample(packet).encryptedData, duration: duration, isSync: true)
+            progress.report(.audio, time / video.end)
         }
-        return audioRanges(startTimes: laid, segmentStarts: segmentStarts).allSatisfy { !$0.isEmpty }
+        guard placer.coversVideo, var files else { return nil }
+        try files.closeSegment()
+        return files.sizes
     }
 
-    /// Each audio segment's packets and decode time: the packets grouped by where the segments emit them
-    /// (`laidTimes`), so every packet's emitted time falls within its segment's range (ADR-0055 §4's ranges), and each
-    /// segment's `tfdt` (`audioDecodeTimes`).
-    static func audioSegments(_ packets: [(sample: FMP4Writer.Sample, time: Double)], sampleRate: UInt32,
-                              segmentStarts: [Double]) -> (ranges: [Range<Int>], decodeTimes: [UInt64]) {
-        let ranges = audioRanges(startTimes: laidTimes(packets, sampleRate: sampleRate), segmentStarts: segmentStarts)
-        return (ranges, audioDecodeTimes(packets, ranges: ranges, sampleRate: sampleRate))
-    }
+    /// Places audio packets on the package's timeline, one at a time in their order, and tells whether they cover the
+    /// video.
+    ///
+    /// The segments emit the packets end to end from the first one's time (never before 0), at the sample rate: the
+    /// audio's decode times are contiguous from segment to segment (ADR-0055 §4). So a packet is cut, grouped into a
+    /// segment and checked by where it is emitted, not by its own time, which may differ by jitter, or because the
+    /// first packet was moved to 0.
+    struct AudioPlacer {
+        let sampleRate: UInt32
+        let video: VideoSpan
+        /// Where the next packet is emitted, at the sample rate; nil before the first.
+        private var nextDecodeTime: UInt64?
+        /// The last packet placed: its segment, and where it is emitted, in seconds.
+        private var last: (segment: Int, emitted: Double, duration: UInt32)?
+        /// Whether, so far, the first packet starts in time, every packet is emitted near its own time, and no segment
+        /// was passed over without one.
+        private(set) var mayCoverVideo = true
 
-    /// Each segment's audio decode time (`tfdt`), at the sample rate, for the packets of each of `ranges`. The first
-    /// is its first packet's time (never before 0), and each later one where the one before it ends: the audio's decode
-    /// times are contiguous from segment to segment (ADR-0055 §4), the times `laidTimes` gives. `covers` has checked
-    /// that this keeps every packet within its own duration of its time.
-    static func audioDecodeTimes(_ packets: [(sample: FMP4Writer.Sample, time: Double)], ranges: [Range<Int>],
-                                 sampleRate: UInt32) -> [UInt64] {
-        var time = packets.first.map { UInt64((max($0.time, 0) * Double(sampleRate)).rounded()) } ?? 0
-        return ranges.map { range in
-            defer { time += packets[range].reduce(UInt64(0)) { $0 + UInt64($1.sample.duration) } }
-            return time
+        init(sampleRate: UInt32, video: VideoSpan) {
+            self.sampleRate = sampleRate
+            self.video = video
         }
+
+        /// The segment that emits a packet, and its decode time at the sample rate; nil for a packet outside the
+        /// package's span: one that ends before its start, or that would be emitted at the video's end or later. The
+        /// first packet is moved to no earlier than 0.
+        /// - Parameters:
+        ///   - duration: The packet's, at the sample rate.
+        ///   - time: The packet's presentation time on the package's timeline, in seconds.
+        mutating func place(duration: UInt32, at time: Double) -> (segment: Int, decodeTime: UInt64)? {
+            let rate = Double(sampleRate), length = Double(duration) / rate
+            guard sampleRate > 0, time + length > 0 else { return nil }
+            let time = max(time, 0)
+            let decodeTime = nextDecodeTime ?? UInt64((time * rate).rounded())
+            nextDecodeTime = decodeTime + UInt64(duration)
+            let emitted = Double(decodeTime) / rate
+            guard emitted < video.end else { return nil }
+
+            let segment = FMP4RecordingProtectionService.segment(at: emitted, from: last?.segment ?? 0,
+                                                                 segmentStarts: video.segmentStarts)
+            // The sound may start before the first presented frame, or within a packet after it.
+            let isInTime = last != nil || emitted <= max(video.start, 0) + length
+            // Jitter within a packet is absorbed; a longer gap or overlap is not contiguous.
+            let isContiguous = abs(time - emitted) <= length
+            if !isInTime || !isContiguous || segment > last.map({ $0.segment + 1 }) ?? 0 { mayCoverVideo = false }
+            last = (segment, emitted, duration)
+            return (segment, decodeTime)
+        }
+
+        /// Whether the packets placed cover the video's span: each segment emits at least one, the first starts within
+        /// its own duration of the first presented frame, the last ends within its own duration of the video's end, and
+        /// each is emitted within its own duration of its own time (ADR-0055 §4).
+        var coversVideo: Bool {
+            guard mayCoverVideo, let last else { return false }
+            return last.segment == video.segmentStarts.count - 1
+                && last.emitted + 2 * Double(last.duration) / Double(sampleRate) >= video.end
+        }
+    }
+
+    /// The segment `time` falls in, at or after segment `current`: the last that starts at or before it.
+    static func segment(at time: Double, from current: Int, segmentStarts: [Double]) -> Int {
+        var segment = current
+        while segment + 1 < segmentStarts.count, time >= segmentStarts[segment + 1] { segment += 1 }
+        return segment
     }
 
     /// `track` packaged as it is, when it is AAC-LC whose channel configuration states a channel count a playlist may
@@ -776,7 +865,8 @@ public actor FMP4RecordingProtectionService {
     /// - Returns: The M4A, and its origin: where its time 0 is on the asset's timeline, which is where its first sample
     ///   is: the sound's start, or the silence's before it.
     static func mix(_ tracks: [AVAssetTrack], of asset: AVURLAsset, into url: URL, from start: CMTime,
-                    through end: CMTime) async throws -> (url: URL, origin: CMTime) {
+                    through end: CMTime, progress: PackagingProgress = PackagingProgress(nil)) async throws
+        -> (url: URL, origin: CMTime) {
         var channels = 1
         for track in tracks {
             for format in try await track.load(.formatDescriptions)
@@ -805,6 +895,10 @@ public actor FMP4RecordingProtectionService {
         guard writer.startWriting() else {
             throw FMP4ProtectionError.encodingFailed(writer.error?.localizedDescription ?? "audio mix writer")
         }
+        defer {
+            reader.cancelReading()
+            if writer.status == .writing { writer.cancelWriting() }
+        }
         writer.startSession(atSourceTime: .zero)
         var origin: CMTime?  // the M4A's time 0 on the asset's timeline: its first sample's time
         // `buffer`, at its time on the asset's timeline less the origin.
@@ -832,8 +926,10 @@ public actor FMP4RecordingProtectionService {
         }
         var written = CMTime.zero  // where the last buffer appended ends, on the asset's timeline
         var format: CMFormatDescription?
-        while let buffer = output.copyNextSampleBuffer() {
+        while let buffer = autoreleasepool(invoking: { output.copyNextSampleBuffer() }) {
+            try Task.checkCancellation()
             let time = CMSampleBufferGetPresentationTimeStamp(buffer)
+            progress.report(.audio, (time - start).seconds / (end - start).seconds)
             if origin == nil {
                 guard let first = CMSampleBufferGetFormatDescription(buffer) else {
                     throw FMP4ProtectionError.encodingFailed("audio mix without a format")
@@ -1014,21 +1110,23 @@ public actor FMP4RecordingProtectionService {
         return (bytes[offset], cursor ..< cursor + length)
     }
 
-    /// Every AAC packet of the audio track, each encrypted whole-block full-sample, with its duration at the sample
+    /// Reads every AAC packet of the audio track, in order, calling `body` with its bytes, its duration at the sample
     /// rate and its presentation time plus `timeOffset`, in seconds. A sample buffer of compressed audio holds several
     /// packets; each is its own sample.
-    static func readAudio(_ source: AudioSource, encryptor: CBCSEncryptor,
-                          timeOffset: Double) throws -> [(sample: FMP4Writer.Sample, time: Double)] {
+    private static func forEachPacket(of source: AudioSource, timeOffset: Double,
+                                      _ body: (_ packet: Data, _ duration: UInt32, _ time: Double) throws -> Void) throws {
         let reader = try AVAssetReader(asset: source.asset)
         let output = AVAssetReaderTrackOutput(track: source.track, outputSettings: nil)
         reader.add(output)
         guard reader.startReading() else {
             throw FMP4ProtectionError.readFailed(reader.error?.localizedDescription ?? "audio reader did not start")
         }
-        var samples: [(sample: FMP4Writer.Sample, time: Double)] = []
-        while let buffer = output.copyNextSampleBuffer() {
+        defer { reader.cancelReading() }
+        while try autoreleasepool(invoking: {
+            try Task.checkCancellation()
+            guard let buffer = output.copyNextSampleBuffer() else { return false }
             let count = CMSampleBufferGetNumSamples(buffer)
-            guard count > 0, let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
+            guard count > 0, let block = CMSampleBufferGetDataBuffer(buffer) else { return true }
             var bytes = [UInt8](repeating: 0, count: CMBlockBufferGetDataLength(block))
             guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: bytes.count,
                                              destination: &bytes) == noErr else {
@@ -1066,32 +1164,14 @@ public actor FMP4RecordingProtectionService {
                 guard duration.isNumeric, duration.value > 0, time.isNumeric else {
                     throw FMP4ProtectionError.readFailed("audio packet without a duration or a time")
                 }
-                samples.append((FMP4Writer.Sample(
-                    data: encryptor.encryptAudioSample(packet).encryptedData,
-                    duration: UInt32((duration.seconds * Double(source.sampleRate)).rounded()),
-                    isSync: true), time.seconds + source.presentationOffset + timeOffset))
+                try body(packet, UInt32((duration.seconds * Double(source.sampleRate)).rounded()),
+                         time.seconds + source.presentationOffset + timeOffset)
             }
-        }
+            return true
+        }) {}
         guard reader.status == .completed else {
             throw FMP4ProtectionError.readFailed(reader.error?.localizedDescription ?? "audio reader did not finish")
         }
-        return samples
-    }
-
-    /// The audio packets of each segment: those that start at or after its start and before the next segment's, so
-    /// the last segment takes every packet left, and the first every packet before the second.
-    static func audioRanges(startTimes: [Double], segmentStarts: [Double]) -> [Range<Int>] {
-        var ranges: [Range<Int>] = []
-        var start = 0
-        for (index, _) in segmentStarts.enumerated() {
-            var end = startTimes.count
-            if index + 1 < segmentStarts.count {
-                end = startTimes[start...].firstIndex { $0 >= segmentStarts[index + 1] } ?? startTimes.count
-            }
-            ranges.append(start ..< end)
-            start = end
-        }
-        return ranges
     }
 
     // MARK: - Segmentation
@@ -1102,42 +1182,48 @@ public actor FMP4RecordingProtectionService {
         let isSync: Bool
     }
 
-    /// Sample index ranges for the media segments. Each opens on a sync
+    /// Cuts the samples into media segments as they come. Each segment opens on a sync
     /// sample, as `#EXT-X-INDEPENDENT-SEGMENTS` promises: a segment closes at
     /// whichever sync sample lands nearer `targetDuration`, the first at or
     /// past it or the last short of it (if at least half way), so a keyframe
     /// a few ticks early does not stretch the segment a whole GOP.
-    static func segmentRanges(for samples: [SegmentSample], targetDuration: UInt64) -> [Range<Int>] {
-        var ranges: [Range<Int>] = []
-        var start = 0
-        var accumulated: UInt64 = 0  // duration of samples[start ..< index]
-        var shortOfTarget: (index: Int, accumulated: UInt64)?  // last sync sample before the target
-        for (index, sample) in samples.enumerated() {
-            while index > start, sample.isSync {
+    struct Segmenter {
+        let targetDuration: UInt64
+        /// The open segment's samples, and their duration.
+        private var count = 0, accumulated: UInt64 = 0
+        /// The same up to its last sync sample before the target.
+        private var shortOfTarget: (count: Int, accumulated: UInt64)?
+
+        init(targetDuration: UInt64) { self.targetDuration = targetDuration }
+
+        /// Adds the next sample.
+        /// - Returns: The segments that close before it, first to last, as how many samples each takes from the open
+        ///   segment's start.
+        mutating func add(_ sample: SegmentSample) -> [Int] {
+            var closed: [Int] = []
+            while count > 0, sample.isSync {
                 if accumulated < targetDuration {
-                    shortOfTarget = (index, accumulated)
+                    shortOfTarget = (count, accumulated)
                     break
                 }
                 if let earlier = shortOfTarget, earlier.accumulated * 2 >= targetDuration,
                    targetDuration - earlier.accumulated < accumulated - targetDuration {
                     // Close at the earlier one, then weigh this sample again in the new segment.
-                    ranges.append(start ..< earlier.index)
-                    start = earlier.index
+                    closed.append(earlier.count)
+                    count -= earlier.count
                     accumulated -= earlier.accumulated
                     shortOfTarget = nil
                     continue
                 }
-                ranges.append(start ..< index)
-                start = index
+                closed.append(count)
+                count = 0
                 accumulated = 0
                 shortOfTarget = nil
             }
+            count += 1
             accumulated += UInt64(sample.duration)
+            return closed
         }
-        if start < samples.count {
-            ranges.append(start ..< samples.count)
-        }
-        return ranges
     }
 
     /// `#EXT-X-TARGETDURATION` for segments that end at sync samples, not at
@@ -1302,11 +1388,33 @@ public actor FMP4RecordingProtectionService {
         entryNames: [String],
         entrySize: (URL) throws -> Int = fileSize
     ) throws -> Data {
-        // Its size first, from the entries' sizes: nothing is read for an archive a ZIP cannot hold.
-        let sizes = try entryNames.map { (name: $0, size: try entrySize(tempDir.appendingPathComponent($0))) }
-        let totalArchiveSize = archiveSize(entries: [(FairPlayPackage.manifestName, manifestData.count)] + sizes)
-        try checkArchiveSize(totalArchiveSize)
+        var archive = Data()
+        archive.reserveCapacity(try checkedArchiveSize(tempDir: tempDir, manifestData: manifestData,
+                                                       entryNames: entryNames, entrySize: entrySize))
+        try writeTDFArchive(tempDir: tempDir, manifestData: manifestData, entryNames: entryNames) { archive.append($0) }
+        return archive
+    }
 
+    /// The archive's size, from its entries' sizes: nothing is read for an archive a ZIP cannot hold.
+    static func checkedArchiveSize(tempDir: URL, manifestData: Data, entryNames: [String],
+                                   entrySize: (URL) throws -> Int = fileSize) throws -> Int {
+        let sizes = try entryNames.map { (name: $0, size: try entrySize(tempDir.appendingPathComponent($0))) }
+        let size = archiveSize(entries: [(FairPlayPackage.manifestName, manifestData.count)] + sizes)
+        try checkArchiveSize(size)
+        return Int(size)
+    }
+
+    /// Hands `output` the bytes of `createTDFArchive`'s archive, in order and in pieces, holding one piece at a time.
+    /// Each entry is read twice, first for the CRC-32 and size its header states before its data.
+    /// - Parameter removingEntries: Deletes each entry's file once it is in the archive, so that the two never take the
+    ///   space of two archives.
+    static func writeTDFArchive(
+        tempDir: URL,
+        manifestData: Data,
+        entryNames: [String],
+        removingEntries: Bool = false,
+        to output: (Data) throws -> Void
+    ) throws {
         // Within the ceiling every field fits; a conversion that does not is a failure, never a trap.
         func field32(_ value: Int) throws -> UInt32 {
             guard let field = UInt32(exactly: value) else {
@@ -1321,18 +1429,19 @@ public actor FMP4RecordingProtectionService {
             return field
         }
 
-        // Pre-allocate the exact archive capacity and stream one file at a time from disk so
-        // we never hold both a full `files` array and the output `archive` buffer in RAM simultaneously.
-        var archive = Data()
-        if let capacity = Int(exactly: totalArchiveSize) {
-            archive.reserveCapacity(capacity)
+        var written = 0  // the archive's bytes so far
+        func write(_ data: Data) throws {
+            try output(data)
+            written += data.count
         }
-
         var centralDirectory = Data()
-        var localOffset: UInt32 = 0
         let totalEntryCount = 1 + entryNames.count
 
-        func appendEntry(name: String, data: Data) throws {
+        func appendEntry(name: String, data: EntryData) throws {
+            let localOffset = try field32(written)
+            var checksum = CRC32()
+            try data.read { checksum.update($0) }
+
             var localHeader = Data()
             localHeader.append(contentsOf: [0x50, 0x4B, 0x03, 0x04]) // Signature
             localHeader.append(contentsOf: [0x14, 0x00])            // Version needed (2.0)
@@ -1341,10 +1450,10 @@ public actor FMP4RecordingProtectionService {
             localHeader.append(contentsOf: [0x00, 0x00])            // Last mod time
             localHeader.append(contentsOf: [0x00, 0x00])            // Last mod date
 
-            let crc = crc32(data)
+            let crc = checksum.value
             localHeader.append(crc.littleEndianData)
 
-            let size = try field32(data.count)
+            let size = try field32(checksum.count)
             localHeader.append(size.littleEndianData)
             localHeader.append(size.littleEndianData)
 
@@ -1354,8 +1463,12 @@ public actor FMP4RecordingProtectionService {
             localHeader.append(contentsOf: [0x00, 0x00])            // Extra field length
             localHeader.append(filenameData)
 
-            archive.append(localHeader)
-            archive.append(data)
+            try write(localHeader)
+            let dataOffset = written
+            try data.read(write)
+            guard written - dataOffset == checksum.count else {
+                throw FMP4ProtectionError.packagingFailed("\(name) changed while it was archived")
+            }
 
             var cdEntry = Data()
             cdEntry.append(contentsOf: [0x50, 0x4B, 0x01, 0x02]) // Signature
@@ -1378,18 +1491,20 @@ public actor FMP4RecordingProtectionService {
             cdEntry.append(filenameData)
 
             centralDirectory.append(cdEntry)
-            localOffset = try field32(archive.count)
         }
 
         // Write manifest first, then stream each media/envelope entry one at a time
-        try appendEntry(name: FairPlayPackage.manifestName, data: manifestData)
+        try appendEntry(name: FairPlayPackage.manifestName, data: .memory(manifestData))
         for name in entryNames {
-            let entryData = try Data(contentsOf: tempDir.appendingPathComponent(name))
-            try appendEntry(name: name, data: entryData)
+            let url = tempDir.appendingPathComponent(name)
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            try appendEntry(name: name, data: .file(file))
+            if removingEntries { try? FileManager.default.removeItem(at: url) }
         }
 
-        let cdOffset = archive.count
-        archive.append(centralDirectory)
+        let cdOffset = written
+        try write(centralDirectory)
 
         // End of central directory
         var eocd = Data()
@@ -1402,24 +1517,45 @@ public actor FMP4RecordingProtectionService {
         eocd.append(try field32(cdOffset).littleEndianData)
         eocd.append(contentsOf: [0x00, 0x00])            // Comment length
 
-        archive.append(eocd)
+        try write(eocd)
+    }
 
-        return archive
+    /// An archive entry's data, to be read from its start as often as asked.
+    private enum EntryData {
+        case memory(Data)
+        case file(FileHandle)
+
+        func read(_ body: (Data) throws -> Void) throws {
+            switch self {
+            case let .memory(data):
+                try body(data)
+            case let .file(file):
+                try file.seek(toOffset: 0)
+                try file.forEachPiece(body)
+            }
+        }
     }
 
     private static let crcTable: [UInt32] = makeCRCTable()
 
     /// Simple CRC-32 implementation using cached lookup table
-    private static func crc32(_ data: Data) -> UInt32 {
-        var crc: UInt32 = 0xFFFFFFFF
-        let table = crcTable
+    private struct CRC32 {
+        private var register: UInt32 = 0xFFFFFFFF
+        /// The number of bytes added.
+        private(set) var count = 0
 
-        for byte in data {
-            let index = Int((crc ^ UInt32(byte)) & 0xFF)
-            crc = table[index] ^ (crc >> 8)
+        var value: UInt32 { ~register }
+
+        mutating func update(_ data: Data) {
+            var crc = register
+            crcTable.withUnsafeBufferPointer { table in
+                data.withUnsafeBytes { bytes in
+                    for byte in bytes { crc = table[Int((crc ^ UInt32(byte)) & 0xFF)] ^ (crc >> 8) }
+                }
+            }
+            register = crc
+            count += data.count
         }
-
-        return ~crc
     }
 
     private static func makeCRCTable() -> [UInt32] {
