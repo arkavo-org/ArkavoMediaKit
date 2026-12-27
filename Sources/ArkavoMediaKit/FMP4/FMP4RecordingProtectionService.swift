@@ -78,9 +78,10 @@ public actor FMP4RecordingProtectionService {
     ///
     /// Package one recording at a time: many calls at once can stall.
     ///
-    /// The package's files are in a directory of their own under the temporary directory until the call ends. They are
-    /// encrypted, but for sound that has to be mixed: that is there as it was mixed until it is encrypted, or cannot be.
-    /// A process that is killed leaves the directory, which a later call deletes.
+    /// The package's files are in a directory of their own under the temporary directory until the call ends, as they
+    /// are in the archive: the media encrypted, the playlists and init segments not. Sound that has to be mixed is there
+    /// unencrypted too, while it is mixed and until it is encrypted, or cannot be. A process that is killed leaves the
+    /// directory; a later call deletes it, once no process has the ID that one had.
     ///
     /// - Parameters:
     ///   - videoURL: URL to the source video file

@@ -29,8 +29,16 @@ struct FMP4ProtectToFileTests {
             envelopeKeyHTTP: URLSessionFairPlayHTTP(), variables: .fixed, temporaryDirectory: temporary)
     }
 
+    private static func directoryName() -> String {
+        #if os(macOS)
+        DiskImage.directoryName()
+        #else
+        UUID().uuidString
+        #endif
+    }
+
     private func withDirectory(_ body: (URL) async throws -> Void) async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("to-file-\(UUID().uuidString)")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(Self.directoryName())
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         try await body(directory)
@@ -462,6 +470,34 @@ struct FMP4ProtectToFileTests {
             }
         }
     }
+
+    @Test("a disk image that a killed test process left is detached and deleted, and one in use is not")
+    func abandonedDiskImage() async throws {
+        try await withDirectory { directory in
+            try await DiskImage.with(megabytes: 30, in: directory) { image in
+                let note = directory.appendingPathComponent("note").path
+                await #expect(processExitsWith: .signal(SIGKILL)) { [note = note as String] in
+                    try await FMP4ProtectToFileTests().withDirectory { directory in
+                        try await DiskImage.with(megabytes: 30, in: directory) { _ in
+                            try Data(directory.path.utf8).write(to: URL(fileURLWithPath: note))
+                            kill(getpid(), SIGKILL)
+                            while true { sleep(1) }
+                        }
+                    }
+                }
+                let left = URL(fileURLWithPath: String(decoding: try Data(contentsOf: URL(fileURLWithPath: note)), as: UTF8.self))
+                #expect(try DiskImage.isAttached(left.appendingPathComponent("volume.asif")))
+
+                let another = directory.appendingPathComponent("another")
+                try FileManager.default.createDirectory(at: another, withIntermediateDirectories: true)
+                try await DiskImage.with(megabytes: 30, in: another) { _ in
+                    let isLeft = try DiskImage.isAttached(left.appendingPathComponent("volume.asif")), names = try image.names()
+                    #expect(!isLeft && !FileManager.default.fileExists(atPath: left.path))
+                    #expect(names.isEmpty)  // the one in use still has its volume
+                }
+            }
+        }
+    }
     #endif
 
     // MARK: - What lies in the temporary directory
@@ -547,6 +583,7 @@ struct FMP4ProtectToFileTests {
                 let working = try WorkingDirectory.make(in: URL(fileURLWithPath: path))
                 try Data("sound".utf8).write(to: working.appendingPathComponent("audio.m4a"))
                 kill(getpid(), SIGKILL)
+                while true { sleep(1) }  // the signal may come after `kill` returns
             }
             let left = try #require(try Self.names(in: temporary).first)
             #expect(FileManager.default.fileExists(atPath: temporary.appendingPathComponent("\(left)/audio.m4a").path))
