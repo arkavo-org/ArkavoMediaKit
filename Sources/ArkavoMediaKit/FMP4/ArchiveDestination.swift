@@ -20,9 +20,7 @@ struct ArchiveDestination {
         // written.
         if access(directory.path, W_OK | X_OK) != 0, errno != EPERM { throw Self.error(errno, at: directory) }
         try withReplacementDirectory { replacement in
-            if let from = Self.device(of: replacement), let to = Self.device(of: directory), from != to {
-                throw Self.error(EXDEV, at: url)
-            }
+            if Self.areOnDifferentVolumes(replacement, directory) { throw Self.error(EXDEV, at: url) }
         }
     }
 
@@ -52,10 +50,14 @@ struct ArchiveDestination {
         try body(directory)
     }
 
-    /// The volume a directory is on; nil when the system does not say.
-    private static func device(of directory: URL) -> dev_t? {
-        var status = stat()
-        return stat(directory.path, &status) == 0 ? status.st_dev : nil
+    /// Whether two directories are on different volumes; false when the system does not say. Not by `stat`, for which an
+    /// app has to declare a reason in its privacy manifest.
+    static func areOnDifferentVolumes(_ one: URL, _ other: URL) -> Bool {
+        func volume(of directory: URL) -> (any NSObjectProtocol)? {
+            (try? directory.resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier
+        }
+        guard let one = volume(of: one), let other = volume(of: other) else { return false }
+        return !one.isEqual(other)
     }
 
     private static func error(_ code: Int32, at url: URL) -> CocoaError {

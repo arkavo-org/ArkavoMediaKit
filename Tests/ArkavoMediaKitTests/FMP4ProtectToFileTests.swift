@@ -411,6 +411,13 @@ struct FMP4ProtectToFileTests {
     func anotherVolume() async throws {
         try await withDirectory { directory in
             try await DiskImage.with(megabytes: 40, in: directory) { image in
+                let other = directory.appendingPathComponent("other"), missing = directory.appendingPathComponent("missing")
+                try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+                #expect(ArchiveDestination.areOnDifferentVolumes(directory, image.volume))
+                #expect(!ArchiveDestination.areOnDifferentVolumes(directory, other))
+                #expect(!ArchiveDestination.areOnDifferentVolumes(missing, image.volume))
+                #expect(!ArchiveDestination.areOnDifferentVolumes(directory, missing))
+
                 let link = directory.appendingPathComponent("link"), file = link.appendingPathComponent("package.tdf")
                 try FileManager.default.createSymbolicLink(at: link, withDestinationURL: image.volume)
                 let temporary = try Self.temporaryDirectory(in: directory), service = try Self.service(temporary: temporary)
