@@ -464,39 +464,141 @@ struct FMP4ProtectToFileTests {
     }
     #endif
 
-    // MARK: - What a killed process leaves
+    // MARK: - What lies in the temporary directory
 
-    @Test("a call deletes a working directory left more than a day before, and nothing else")
-    func staleWorkingDirectories() async throws {
+    /// The mix is the one file there that is not encrypted.
+    private static func hasMix(in directory: URL) throws -> Bool {
+        try names(in: directory).contains { $0.contains("m4a") }
+    }
+
+    @Test("mixed sound is gone once it is packaged, before the archive is made",
+          arguments: [Input.twoTracks, .pcm, .shortSound, .lateSound])
+    func mixIsDeleted(_ input: Input) async throws {
         try await withDirectory { directory in
-            let temporary = try Self.temporaryDirectory(in: directory), day: TimeInterval = 24 * 60 * 60
-            /// A directory, or a file, of a name and age.
-            func leave(_ name: String, age: TimeInterval, isDirectory: Bool = true) throws {
-                let url = temporary.appendingPathComponent(name)
-                if isDirectory {
-                    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-                    try Data("segment".utf8).write(to: url.appendingPathComponent("video-segment0.m4s"))
-                } else {
-                    try Data().write(to: url)
-                }
-                try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)], ofItemAtPath: url.path)
+            let movie = try await input.movie(in: directory), temporary = try Self.temporaryDirectory(in: directory)
+            let progress = Mutex<[(fraction: Double, hasMix: Bool)]>([])
+            try await Self.service(temporary: temporary).protectVideo(
+                videoURL: movie, to: directory.appendingPathComponent("package.tdf"), policyJSON: Self.policy(),
+                progress: { fraction in
+                    guard fraction < 1, let name = try? Self.names(in: temporary).first,
+                          let hasMix = try? Self.hasMix(in: temporary.appendingPathComponent(name)) else { return }
+                    progress.withLock { $0.append((fraction, hasMix)) }
+                })
+            let all = progress.withLock { $0 }, end = PackagingProgress.Step.audio.range.upperBound
+            #expect(all.contains { $0.fraction < end && $0.hasMix })
+            let after = all.filter { $0.fraction >= end }
+            #expect(after.count > 10 && !after.contains { $0.hasMix })
+        }
+    }
+
+    /// Two tracks are mixed at once, and the progress is the mix's. One that stops before the video is mixed to where it
+    /// stops, 0.4, and the progress after that is that of reading the mix.
+    @Test("a mix is deleted when the task is cancelled while it is made, and while it is read",
+          arguments: [(Input.twoTracks, 0.37), (.shortSound, 0.43)])
+    func cancelledMix(_ input: Input, at fraction: Double) async throws {
+        try await withDirectory { directory in
+            let asset = AVURLAsset(url: try await input.movie(in: directory)), hadMix = Mutex(false)
+            // Not a packager's: that deletes the directory too.
+            let working = try Self.temporaryDirectory(in: directory)
+            let progress = PackagingProgress {
+                guard $0 >= fraction else { return }
+                if (try? Self.hasMix(in: working)) == true { hadMix.withLock { $0 = true } }
+                withUnsafeCurrentTask { $0?.cancel() }
             }
-            let stale = try WorkingDirectory.make(in: temporary).lastPathComponent
-            let recent = try WorkingDirectory.make(in: temporary).lastPathComponent
-            let file = try WorkingDirectory.make(in: temporary).lastPathComponent
-            try FileManager.default.removeItem(at: temporary.appendingPathComponent(file))
-            try leave(stale, age: day + 60)
-            try leave(recent, age: day - 60)
-            try leave(file, age: 2 * day, isDirectory: false)
-            try leave(UUID().uuidString, age: 2 * day)
-            try leave("ArkavoMediaKit-protect-other", age: 2 * day)
-            let kept = try Self.names(in: temporary).subtracting([stale])
+            let task = Task { try await Self.packageAudio(of: asset, into: working, segmentStarts: [0], progress: progress) }
+            await #expect(throws: CancellationError.self) { try await task.value }
+            #expect(hadMix.withLock { $0 })
+            #expect(try !Self.hasMix(in: working))
+        }
+    }
+
+    @Test("a mix that cannot be packaged is deleted")
+    func refusedMix() async throws {
+        try await withDirectory { directory in
+            let asset = AVURLAsset(url: try await Input.twoTracks.movie(in: directory)), hadMix = Mutex(false)
+            let working = try Self.temporaryDirectory(in: directory)
+            let progress = PackagingProgress { _ in
+                if (try? Self.hasMix(in: working)) == true { hadMix.withLock { $0 = true } }
+            }
+            // No sound reaches a segment after the video's end.
+            await #expect(throws: FMP4ProtectionError.self) {
+                try await Self.packageAudio(of: asset, into: working, segmentStarts: [0, 100], progress: progress)
+            }
+            #expect(hadMix.withLock { $0 })
+            #expect(try !Self.hasMix(in: working))
+        }
+    }
+
+    /// Packages the sound of a movie of 400 frames.
+    private static func packageAudio(of asset: AVURLAsset, into directory: URL, segmentStarts: [Double],
+                                     progress: PackagingProgress) async throws {
+        _ = try await FMP4RecordingProtectionService.packageAudio(
+            of: asset, tracks: try await asset.loadTracks(withMediaType: .audio), into: directory,
+            key: Data(repeating: 1, count: 16), iv: Data(repeating: 2, count: 16), now: { Date() }, timeOffset: 0,
+            covering: .init(start: 0, end: 400.0 / 30, segmentStarts: segmentStarts), progress: progress)
+    }
+
+    #if os(macOS)
+    @Test("a call deletes the working directory a killed process left, and nothing else")
+    func abandonedWorkingDirectories() async throws {
+        try await withDirectory { directory in
+            let temporary = try Self.temporaryDirectory(in: directory), path = temporary.path
+            await #expect(processExitsWith: .signal(SIGKILL)) { [path = path as String] in
+                let working = try WorkingDirectory.make(in: URL(fileURLWithPath: path))
+                try Data("sound".utf8).write(to: working.appendingPathComponent("audio.m4a"))
+                kill(getpid(), SIGKILL)
+            }
+            let left = try #require(try Self.names(in: temporary).first)
+            #expect(FileManager.default.fileExists(atPath: temporary.appendingPathComponent("\(left)/audio.m4a").path))
+
+            // Not directories that `make` made: another name, or no directory. Process 1 always runs, and is another
+            // user's.
+            let id = UUID().uuidString, process = try #require(left.split(separator: "-").dropFirst(2).first)
+            let kept = [id, "ArkavoMediaKit-protect-\(id)", "ArkavoMediaKit-protect-\(process)-other",
+                        "ArkavoMediaKit-protect-0-\(id)", "ArkavoMediaKit-protect-1-\(id)"]
+            for name in kept {
+                try FileManager.default.createDirectory(at: temporary.appendingPathComponent(name), withIntermediateDirectories: true)
+            }
+            let file = "ArkavoMediaKit-protect-\(process)-\(id)"
+            try Data().write(to: temporary.appendingPathComponent(file))
 
             let movie = try await SyntheticMovie.make(in: directory)
             _ = try await Self.service(temporary: temporary).protectVideo(videoURL: movie, policyJSON: Self.policy())
-            #expect(try Self.names(in: temporary) == kept)
+            #expect(try Self.names(in: temporary) == Set(kept + [file]))
         }
     }
+
+    /// As when it was suspended, or the Mac asleep, for longer than that.
+    @Test("no call deletes the working directory of one that is still at work, in this process or another")
+    func workingDirectoryInUse() async throws {
+        try await withDirectory { directory in
+            let movie = try await SyntheticMovie.make(in: directory, frames: 60), file = directory.appendingPathComponent("package.tdf")
+            let signature = FairPlayKeyEnvelope.DeviceSignature(
+                keyId: Data(repeating: 1, count: 32).base64EncodedString(), assertion: Data([2]))
+            let key = try TestEnvelopeKey().publicKeyPEM
+            let expected = try await Self.service(publicKeyPEM: key).protectVideo(
+                videoURL: movie, policyJSON: Self.policy(), deviceSignature: { _ in signature })
+
+            let temporary = try Self.temporaryDirectory(in: directory), path = temporary.path
+            try await Self.service(publicKeyPEM: key, temporary: temporary).protectVideo(
+                videoURL: movie, to: file, policyJSON: Self.policy(), deviceSignature: { _ in
+                    // The package's files are written, and wait for the device.
+                    let working = temporary.appendingPathComponent(try #require(try Self.names(in: temporary).first))
+                    try FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: working.path)
+                    let names = try Self.names(in: working)
+                    #expect(names.contains("video-segment0.m4s"))
+                    WorkingDirectory.removeAbandoned(in: temporary)
+                    await #expect(processExitsWith: .success) { [path = path as String] in
+                        WorkingDirectory.removeAbandoned(in: URL(fileURLWithPath: path))
+                    }
+                    #expect(try Self.names(in: working) == names)
+                    return signature
+                })
+            #expect(try Data(contentsOf: file) == expected)
+            #expect(try Self.names(in: temporary).isEmpty)
+        }
+    }
+    #endif
 
     // MARK: - Progress
 

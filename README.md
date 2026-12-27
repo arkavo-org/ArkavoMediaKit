@@ -250,7 +250,7 @@ try await service.protectVideo(videoURL: recording, to: destination, policyJSON:
 - **Free space:** about one archive and its longest segment, besides the recording itself. When the destination is on another volume than the temporary directory, that much on the temporary directory's volume, and one archive on the destination's.
 - **Errors:** those of the method that returns `Data`, and `CocoaError` for a file that cannot be written, such as `.fileWriteOutOfSpace`. A destination that can be seen to be impossible is refused before any work.
 - **One at a time:** many calls at once, of either method, can stall.
-- **A killed process** can leave its working directory in the temporary directory, which a later call deletes after a day, and a partial encrypted archive in the temporary area of the destination's volume.
+- **A killed process** can leave its working directory in the temporary directory, which a later call deletes, and a partial encrypted archive in the temporary area of the destination's volume. The working directory's files are encrypted, but for sound that has to be mixed, which is there as it was mixed until it is encrypted.
 - Everything else, `expectedVideoDigest`, `assertions` and `deviceSignature` included, is as in that method.
 
 ## FairPlay package profile v2 (0.4.0)

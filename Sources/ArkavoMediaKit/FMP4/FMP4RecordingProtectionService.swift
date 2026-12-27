@@ -79,8 +79,8 @@ public actor FMP4RecordingProtectionService {
     /// Package one recording at a time: many calls at once can stall.
     ///
     /// The package's files are in a directory of their own under the temporary directory until the call ends. They are
-    /// encrypted, but for sound that has to be mixed: that is there as it was mixed. A process that is killed leaves the
-    /// directory; a later call deletes one that was left more than a day before.
+    /// encrypted, but for sound that has to be mixed: that is there as it was mixed until it is encrypted, or cannot be.
+    /// A process that is killed leaves the directory, which a later call deletes.
     ///
     /// - Parameters:
     ///   - videoURL: URL to the source video file
@@ -232,7 +232,7 @@ public actor FMP4RecordingProtectionService {
         try FairPlayComponents.checkInsertable(policy)
 
         // Create temporary directory for fMP4 conversion
-        WorkingDirectory.removeStale(in: temporaryDirectory)
+        WorkingDirectory.removeAbandoned(in: temporaryDirectory)
         let tempDir = try WorkingDirectory.make(in: temporaryDirectory)
 
         defer {
@@ -709,7 +709,7 @@ public actor FMP4RecordingProtectionService {
     /// placed on the package's timeline and cut to the video's span, which it covers (`AudioPlacer.coversVideo`).
     ///
     /// One AAC-LC track that covers it is packaged as it is. Anything else is mixed and encoded once, as AAC-LC, with
-    /// silence where there is no sound, into `directory`:
+    /// silence where there is no sound, into `directory`, and that file is deleted when this returns or throws:
     /// - several tracks, as a recorder writes one per source;
     /// - audio in another format;
     /// - AAC-LC whose channel configuration states no channel count a playlist may carry: 0 (a program config element
@@ -721,7 +721,7 @@ public actor FMP4RecordingProtectionService {
     /// contiguous (ADR-0055 §4), and sound is never dropped.
     /// - Throws: `unsupportedAudio` when the mix is not AAC-LC of a supported channel count, or even the mix does not
     ///   cover the video.
-    private static func packageAudio(
+    static func packageAudio(
         of asset: AVURLAsset, tracks: [AVAssetTrack], into directory: URL, key: Data, iv: Data,
         now: @escaping @Sendable () -> Date, timeOffset: Double, covering video: VideoSpan, progress: PackagingProgress
     ) async throws -> AudioComponent {
@@ -739,11 +739,14 @@ public actor FMP4RecordingProtectionService {
            let component = try component(of: source, timeOffset: timeOffset) {
             return component
         }
-        // The mix is on the source's timeline, where package time t is at t less the offset.
-        let mixed = try await mix(tracks, of: asset, into: directory.appendingPathComponent("audio.m4a"),
-                                  from: CMTime(seconds: video.start - timeOffset, preferredTimescale: 48_000),
-                                  through: CMTime(seconds: video.end - timeOffset, preferredTimescale: 48_000),
-                                  progress: progress)
+        // The mix is not encrypted: it is there only while it is made and packaged.
+        let mix = directory.appendingPathComponent("audio.m4a")
+        defer { try? FileManager.default.removeItem(at: mix) }
+        // It is on the source's timeline, where package time t is at t less the offset.
+        let mixed = try await Self.mix(tracks, of: asset, into: mix,
+                                       from: CMTime(seconds: video.start - timeOffset, preferredTimescale: 48_000),
+                                       through: CMTime(seconds: video.end - timeOffset, preferredTimescale: 48_000),
+                                       progress: progress)
         let mixedAsset = AVURLAsset(url: mixed.url)
         guard let track = try await mixedAsset.loadTracks(withMediaType: .audio).first,
               let source = try await passThrough(track, of: mixedAsset) else {
