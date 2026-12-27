@@ -27,6 +27,8 @@ public actor FMP4RecordingProtectionService {
     /// Fetches the license service's envelope key for `.keyEnvelope` when no PEM was given.
     private let envelopeKeyHTTP: any FairPlayHTTP
     private let variables: Variables
+    /// Where each package's working directory goes.
+    private let temporaryDirectory: URL
 
     /// What makes two packages of one input differ: the random values, and the time. Tests fix them to compare packages
     /// byte for byte.
@@ -50,11 +52,12 @@ public actor FMP4RecordingProtectionService {
 
     /// `init(kasURL:kasPublicKeyPEM:)`, fetching the envelope key through `envelopeKeyHTTP`.
     init(kasURL: URL, kasPublicKeyPEM: String?, envelopeKeyHTTP: any FairPlayHTTP,
-         variables: Variables = Variables()) {
+         variables: Variables = Variables(), temporaryDirectory: URL = FileManager.default.temporaryDirectory) {
         self.kasURL = kasURL
         self.kasPublicKeyPEM = kasPublicKeyPEM
         self.envelopeKeyHTTP = envelopeKeyHTTP
         self.variables = variables
+        self.temporaryDirectory = temporaryDirectory
     }
 
     /// Protect video content with fMP4/CBCS encryption for FairPlay streaming.
@@ -72,6 +75,12 @@ public actor FMP4RecordingProtectionService {
     /// The policy's `uuid`, the Policy ID, is the one identifier of the protected item: the key URIs
     /// `skd://<uuid>/<id>` and every asset id the archive records (the key envelope's `assetId`, the legacy profile's
     /// `meta.assetId`) are it. Protecting the same video again with a fresh policy makes a new item.
+    ///
+    /// Package one recording at a time: many calls at once can stall.
+    ///
+    /// The package's files are in a directory of their own under the temporary directory until the call ends. They are
+    /// encrypted, but for sound that has to be mixed: that is there as it was mixed. A process that is killed leaves the
+    /// directory; a later call deletes one that was left more than a day before.
     ///
     /// - Parameters:
     ///   - videoURL: URL to the source video file
@@ -108,7 +117,9 @@ public actor FMP4RecordingProtectionService {
     ///   rather than drop it. `FairPlayEnvelopeKeyError` when `.keyEnvelope` gets no usable envelope key, fetched or
     ///   given as `kasPublicKeyPEM`. `FairPlayKeyEnvelope.AssertionError` for `assertions` with another profile, or that
     ///   the package cannot bind or hold. `FairPlayKeyEnvelope.DeviceSignatureError` likewise for `deviceSignature`.
-    ///   `RecordingVideoDigest.Error` for a video that is not the one of `expectedVideoDigest`.
+    ///   `RecordingVideoDigest.Error` for a video that is not the one of `expectedVideoDigest`. `CancellationError`, or
+    ///   what a key fetch or `deviceSignature` throws when it is cancelled, for a cancelled task: the work stops within
+    ///   a sample or a mebibyte.
     public func protectVideo(
         videoURL: URL,
         policyJSON: Data? = nil,
@@ -132,27 +143,35 @@ public actor FMP4RecordingProtectionService {
     /// Protects a video as `protectVideo(videoURL:policyJSON:profile:kasKeyID:assertions:expectedVideoDigest:deviceSignature:)`
     /// does, and writes the archive to a file. It accepts and refuses the same, and writes the bytes that would return.
     ///
-    /// Its memory does not grow with the video's length or size: the samples are read, encrypted and written as they
-    /// come, and the archive is copied together from files. It takes free space for about one archive on the volume of
-    /// the temporary directory, and for the archive on the destination's; on one volume, about one archive and its
-    /// longest segment in all.
+    /// Its memory stays flat, tens of megabytes, however long or large a video with ordinary keyframe spacing is: the
+    /// samples are read, encrypted and written as they come, and the archive is copied together from files. A segment
+    /// ends only at a keyframe, and memory also grows by about 0.6 KB for each video sample of the longest segment:
+    /// more than 100 MB for two hours at 30 fps with a single keyframe.
+    ///
+    /// It takes free space, besides the video's own, for about one archive and its longest segment. With the destination
+    /// on another volume than the temporary directory, it takes that on the temporary directory's, and one archive on
+    /// the destination's.
     ///
     /// Nothing is at `destinationURL` before the whole archive is: it is written elsewhere on the destination's volume
     /// and then moved there, in place of any file that was there. When this throws, or its task is cancelled, that file
-    /// is as it was and nothing else is left behind. Cancelling stops the work within a sample or a mebibyte, with
-    /// `CancellationError`, or with what a key fetch or a device signer throws when it is cancelled.
+    /// is as it was and nothing else is left behind. A process that is killed can leave the package's directory, as with
+    /// the other method, and a partial archive, encrypted as the whole one is, where the system keeps temporary files on
+    /// the destination's volume. No later call deletes that one.
+    ///
+    /// Package one recording at a time: many calls at once, of either method, can stall.
     ///
     /// - Parameters:
-    ///   - destinationURL: Where the archive goes: a file URL in a directory that exists. A directory there is refused.
-    ///   - expectedVideoDigest: Checked before anything is written to the destination's volume and before the device
-    ///     signs, against the samples as they are packaged: the video is not read again for it.
+    ///   - destinationURL: Where the archive goes: a file URL in a directory that exists, or in a symbolic link to one.
+    ///     A directory there is refused, and a symbolic link to a file is replaced, not followed.
+    ///   - expectedVideoDigest: Checked before any of the archive is written to the destination's volume and before the
+    ///     device signs, against the samples as they are packaged: the video is not read again for it.
     ///   - progress: Called with the fraction of the work done, rising from 0 to 1, at most a few hundred times. 1 comes
     ///     once, when the archive is in place. The calls are in order, never on the main actor, and the work waits for
     ///     each, so return quickly. The fraction follows bytes and media time: it stands still while keys are
     ///     fetched or the device signs.
     /// - Throws: What the other method throws, and for files that cannot be written a `CocoaError`, such as
     ///   `.fileWriteOutOfSpace` for a full disk, `.fileWriteNoPermission` or `.fileNoSuchFile`. A destination that can be
-    ///   seen to be impossible is refused before any other work.
+    ///   seen to be impossible is refused before any other work, and so before the device signs.
     public func protectVideo(
         videoURL: URL,
         to destinationURL: URL,
@@ -164,7 +183,7 @@ public actor FMP4RecordingProtectionService {
         deviceSignature: (@Sendable (_ policyDigest: Data) async throws -> FairPlayKeyEnvelope.DeviceSignature)? = nil,
         progress: (@Sendable (_ fraction: Double) -> Void)? = nil
     ) async throws {
-        try ArchiveDestination.check(destinationURL)
+        let destination = try ArchiveDestination(destinationURL)
         let progress = PackagingProgress(progress)
         try await package(
             videoURL: videoURL, policyJSON: policyJSON, profile: profile, kasKeyID: kasKeyID, assertions: assertions,
@@ -172,7 +191,7 @@ public actor FMP4RecordingProtectionService {
         ) { files in
             let size = try Self.checkedArchiveSize(tempDir: files.directory, manifestData: files.manifest,
                                                    entryNames: files.entryNames)
-            try ArchiveDestination.write(to: destinationURL) { file in
+            try destination.write { file in
                 var written = 0
                 try Self.writeTDFArchive(tempDir: files.directory, manifestData: files.manifest,
                                          entryNames: files.entryNames, removingEntries: true) { piece in
@@ -213,9 +232,8 @@ public actor FMP4RecordingProtectionService {
         try FairPlayComponents.checkInsertable(policy)
 
         // Create temporary directory for fMP4 conversion
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        WorkingDirectory.removeStale(in: temporaryDirectory)
+        let tempDir = try WorkingDirectory.make(in: temporaryDirectory)
 
         defer {
             try? FileManager.default.removeItem(at: tempDir)

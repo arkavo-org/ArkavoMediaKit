@@ -1,8 +1,8 @@
 import Foundation
 
-/// Writes one component's media segments to files as its samples come. It holds what the open segment's `moof` says of
-/// each sample, never more than `SampleSpool` holds of their bytes, and nothing of the segments before it but their
-/// sizes.
+/// Writes one component's media segments to files as its samples come. Of the open segment it holds no more bytes than
+/// `SampleSpool` does, and what its `moof` says of each sample: with the `moof` made from it, about 0.6 KB a video
+/// sample. Of the segments before it, it holds their sizes and durations.
 struct SegmentFiles {
     private let component: FairPlayComponent
     private let writer: FMP4Writer

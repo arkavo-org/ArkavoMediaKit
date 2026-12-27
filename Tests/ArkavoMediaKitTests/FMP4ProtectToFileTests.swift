@@ -16,15 +16,17 @@ struct FMP4ProtectToFileTests {
     private static let kasURL = URL(string: "https://platform.arkavo.net")!
     private static let before = Data("the file before".utf8)
 
-    private static func policy(_ uuid: String = "6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d") -> Data {
-        Data(#"{"uuid":"\#(uuid)","body":{"dataAttributes":[],"dissem":[]}}"#.utf8)
+    private static func policy() -> Data {
+        Data(#"{"uuid":"6a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d","body":{"dataAttributes":[],"dissem":[]}}"#.utf8)
     }
 
     /// A packager whose packages of one input are the same bytes (`Variables.fixed`).
-    private static func service(publicKeyPEM: String? = nil) throws -> FMP4RecordingProtectionService {
+    /// - Parameter temporary: Where its working directories go.
+    private static func service(publicKeyPEM: String? = nil, temporary: URL = FileManager.default.temporaryDirectory) throws
+        -> FMP4RecordingProtectionService {
         FMP4RecordingProtectionService(
             kasURL: kasURL, kasPublicKeyPEM: try publicKeyPEM ?? TestEnvelopeKey().publicKeyPEM,
-            envelopeKeyHTTP: URLSessionFairPlayHTTP(), variables: .fixed)
+            envelopeKeyHTTP: URLSessionFairPlayHTTP(), variables: .fixed, temporaryDirectory: temporary)
     }
 
     private func withDirectory(_ body: (URL) async throws -> Void) async throws {
@@ -39,14 +41,11 @@ struct FMP4ProtectToFileTests {
         Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
     }
 
-    /// Whether the packager's temporary directory for a policy is there.
-    private static func hasWorkingFiles(of uuid: String) -> Bool {
-        let directories = (try? FileManager.default.contentsOfDirectory(
-            at: FileManager.default.temporaryDirectory, includingPropertiesForKeys: nil)) ?? []
-        return directories.contains { directory in
-            let playlist = try? String(contentsOf: directory.appendingPathComponent("video.m3u8"), encoding: .utf8)
-            return playlist?.contains("skd://\(uuid)/video") == true
-        }
+    /// A new directory in `directory` for a packager's temporary files alone, to see what it leaves there.
+    private static func temporaryDirectory(in directory: URL) throws -> URL {
+        let temporary = directory.appendingPathComponent("temporary")
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        return temporary
     }
 
     private static func entries(_ archive: Data) throws -> [(name: String, data: Data)] {
@@ -222,8 +221,8 @@ struct FMP4ProtectToFileTests {
         try await withDirectory { directory in
             let movie = try await SyntheticMovie.make(in: directory, frames: 60, sound: .aac(tracks: 1))
             let other = try await SyntheticMovie.make(in: directory, frames: 61, sound: .aac(tracks: 1))
-            let service = try Self.service(), uuid = UUID().uuidString.lowercased(), policy = Self.policy(uuid)
-            let file = directory.appendingPathComponent("package.tdf")
+            let temporary = try Self.temporaryDirectory(in: directory), policy = Self.policy()
+            let service = try Self.service(temporary: temporary), file = directory.appendingPathComponent("package.tdf")
             try Self.before.write(to: file)
             let names = try Self.names(in: directory)
 
@@ -238,7 +237,7 @@ struct FMP4ProtectToFileTests {
             }
             #expect(try Data(contentsOf: file) == Self.before)
             #expect(try Self.names(in: directory) == names)
-            #expect(!Self.hasWorkingFiles(of: uuid))
+            #expect(try Self.names(in: temporary).isEmpty)
             // Refused with the video read, and nothing after it begun.
             #expect(try #require(fractions.all.last) <= PackagingProgress.Step.video.range.upperBound)
 
@@ -271,18 +270,21 @@ struct FMP4ProtectToFileTests {
             let movie = directory.appendingPathComponent("fixed.mov"), file = directory.appendingPathComponent("package.tdf")
             try await FixedMovie(frames: 700, keyFrameInterval: 50, frameSize: 20_000, audioPackets: 1_100).write(to: movie)
             if replacing { try Self.before.write(to: file) }
-            let names = try Self.names(in: directory), uuid = UUID().uuidString.lowercased()
-            let service = try Self.service(), fractions = Fractions()
+            let temporary = try Self.temporaryDirectory(in: directory), names = try Self.names(in: directory)
+            let service = try Self.service(temporary: temporary), fractions = Fractions()
             let task = Task {
-                try await service.protectVideo(videoURL: movie, to: file, policyJSON: Self.policy(uuid), progress: {
+                try await service.protectVideo(videoURL: movie, to: file, policyJSON: Self.policy(), progress: {
                     fractions.add($0)
-                    if $0 >= fraction { withUnsafeCurrentTask { $0?.cancel() } }
+                    guard $0 >= fraction else { return }
+                    // It is at work in the directory that is empty afterwards.
+                    #expect((try? Self.names(in: temporary).count) == 1)
+                    withUnsafeCurrentTask { $0?.cancel() }
                 })
             }
             await #expect(throws: CancellationError.self) { try await task.value }
             #expect(try Self.names(in: directory) == names)
             if replacing { #expect(try Data(contentsOf: file) == Self.before) }
-            #expect(!Self.hasWorkingFiles(of: uuid))
+            #expect(try Self.names(in: temporary).isEmpty)
             // It stopped where it was cancelled, not at the end.
             let last = try #require(fractions.all.last)
             #expect(last >= fraction && last < fraction + 0.1)
@@ -309,7 +311,13 @@ struct FMP4ProtectToFileTests {
             try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o555])
             #expect(try await refusal(locked.appendingPathComponent("package.tdf")) == .fileWriteNoPermission)
-            #expect(try Self.names(in: directory) == ["locked"])
+
+            let link = directory.appendingPathComponent("link"), dangling = directory.appendingPathComponent("dangling")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: locked)
+            try FileManager.default.createSymbolicLink(at: dangling, withDestinationURL: directory.appendingPathComponent("none"))
+            #expect(try await refusal(link.appendingPathComponent("package.tdf")) == .fileWriteNoPermission)
+            #expect(try await refusal(dangling.appendingPathComponent("package.tdf")) == .fileNoSuchFile)
+            #expect(try Self.names(in: directory) == ["locked", "link", "dangling"])
             #expect(try Self.names(in: locked).isEmpty)
         }
     }
@@ -318,19 +326,20 @@ struct FMP4ProtectToFileTests {
     func destinationLost() async throws {
         try await withDirectory { directory in
             let movie = try await SyntheticMovie.make(in: directory, frames: 60)
-            let folder = directory.appendingPathComponent("folder"), uuid = UUID().uuidString.lowercased()
+            let folder = directory.appendingPathComponent("folder")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let service = try Self.service(), fractions = Fractions()
+            let temporary = try Self.temporaryDirectory(in: directory)
+            let service = try Self.service(temporary: temporary), fractions = Fractions()
             let error = await #expect(throws: CocoaError.self) {
                 try await service.protectVideo(videoURL: movie, to: folder.appendingPathComponent("package.tdf"),
-                                               policyJSON: Self.policy(uuid), progress: {
+                                               policyJSON: Self.policy(), progress: {
                     fractions.add($0)
                     if $0 > 0.9 { try? FileManager.default.removeItem(at: folder) }
                 })
             }
             #expect(error?.code == .fileNoSuchFile)
             #expect(!FileManager.default.fileExists(atPath: folder.path))
-            #expect(!Self.hasWorkingFiles(of: uuid))
+            #expect(try Self.names(in: temporary).isEmpty)
             #expect(!fractions.all.contains(1))
         }
     }
@@ -352,7 +361,7 @@ struct FMP4ProtectToFileTests {
             for existing in [nil, Self.before] {
                 try existing?.write(to: url)
                 #expect(throws: WriteFailed.self) {
-                    try ArchiveDestination.write(to: url) { file in
+                    try ArchiveDestination(url).write { file in
                         try write(file)
                         throw WriteFailed()
                     }
@@ -361,12 +370,131 @@ struct FMP4ProtectToFileTests {
                 #expect(try Self.names(in: directory) == (existing == nil ? [] : ["package.tdf"]))
                 #expect((try? Data(contentsOf: url)) == existing)
             }
-            try ArchiveDestination.write(to: url) { file in
+            try ArchiveDestination(url).write { file in
                 try write(file)
                 #expect(try Data(contentsOf: url) == Self.before)
             }
             #expect(try Data(contentsOf: url) == Data("some bytes".utf8))
             #expect(!FileManager.default.fileExists(atPath: partial.withLock { $0 }))
+        }
+    }
+
+    @Test("a file goes through a link to a directory, and takes the place of a link to a file")
+    func linkedDestination() async throws {
+        try await withDirectory { directory in
+            let folder = directory.appendingPathComponent("folder"), link = directory.appendingPathComponent("link")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: folder)
+            let other = directory.appendingPathComponent("other"), url = link.appendingPathComponent("package.tdf")
+            try Self.before.write(to: other)
+            try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("package.tdf"), withDestinationURL: other)
+
+            try ArchiveDestination(url).write { try $0.write(contentsOf: Data("some bytes".utf8)) }
+            #expect(try Data(contentsOf: folder.appendingPathComponent("package.tdf")) == Data("some bytes".utf8))
+            #expect(try Data(contentsOf: other) == Self.before)
+            #expect(try Self.names(in: folder) == ["package.tdf"])
+            #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == folder.path)
+        }
+    }
+
+    #if os(macOS)
+    /// A folder that is a link to another volume, as when a person keeps recordings on an external disk.
+    @Test("a package reaches another volume through a link, or leaves the volume as it was")
+    func anotherVolume() async throws {
+        try await withDirectory { directory in
+            try await DiskImage.with(megabytes: 40, in: directory) { image in
+                let link = directory.appendingPathComponent("link"), file = link.appendingPathComponent("package.tdf")
+                try FileManager.default.createSymbolicLink(at: link, withDestinationURL: image.volume)
+                let temporary = try Self.temporaryDirectory(in: directory), service = try Self.service(temporary: temporary)
+                let movie = directory.appendingPathComponent("fixed.mov"), signatures = Mutex(0)
+                try await FixedMovie(frames: 700, keyFrameInterval: 50, audioPackets: 1_100).write(to: movie)
+                let sign: @Sendable (Data) async throws -> FairPlayKeyEnvelope.DeviceSignature = { _ in
+                    signatures.withLock { $0 += 1 }
+                    return .init(keyId: Data(repeating: 1, count: 32).base64EncodedString(), assertion: Data([2]))
+                }
+                let data = try await service.protectVideo(videoURL: movie, policyJSON: Self.policy(), deviceSignature: sign)
+                // A new file, then one in its place.
+                for _ in 0 ..< 2 {
+                    try await service.protectVideo(videoURL: movie, to: file, policyJSON: Self.policy(), deviceSignature: sign)
+                    #expect(try Data(contentsOf: image.volume.appendingPathComponent("package.tdf")) == data)
+                    #expect(try image.names() == ["package.tdf"])
+                }
+                #expect(signatures.withLock { $0 } == 3)
+
+                // Cancelled while it writes there.
+                let task = Task {
+                    try await service.protectVideo(videoURL: movie, to: file, policyJSON: Self.policy(), progress: {
+                        guard $0 > 0.9 else { return }
+                        #expect((try? image.names().count) == 2)
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    })
+                }
+                await #expect(throws: CancellationError.self) { try await task.value }
+                #expect(try image.names() == ["package.tdf"])
+
+                // 42 MB do not fit.
+                let large = directory.appendingPathComponent("large.mov")
+                try await FixedMovie(frames: 400, frameSize: 120_000).write(to: large)
+                let error = await #expect(throws: CocoaError.self) {
+                    try await service.protectVideo(videoURL: large, to: file, policyJSON: Self.policy())
+                }
+                #expect(error?.code == .fileWriteOutOfSpace)
+                #expect(try image.names() == ["package.tdf"])
+                #expect(try Data(contentsOf: file) == data)
+                #expect(try Self.names(in: temporary).isEmpty)
+            }
+        }
+    }
+
+    @Test("a full temporary volume is an error, and the destination is as it was")
+    func fullTemporaryVolume() async throws {
+        try await withDirectory { directory in
+            try await DiskImage.with(megabytes: 30, in: directory) { image in
+                let movie = directory.appendingPathComponent("fixed.mov"), file = directory.appendingPathComponent("package.tdf")
+                try await FixedMovie(frames: 400, frameSize: 120_000).write(to: movie)
+                try Self.before.write(to: file)
+                let error = await #expect(throws: CocoaError.self) {
+                    try await Self.service(temporary: image.volume).protectVideo(videoURL: movie, to: file, policyJSON: Self.policy())
+                }
+                #expect(error?.code == .fileWriteOutOfSpace)
+                #expect(try Data(contentsOf: file) == Self.before)
+                #expect(try image.names().isEmpty)
+            }
+        }
+    }
+    #endif
+
+    // MARK: - What a killed process leaves
+
+    @Test("a call deletes a working directory left more than a day before, and nothing else")
+    func staleWorkingDirectories() async throws {
+        try await withDirectory { directory in
+            let temporary = try Self.temporaryDirectory(in: directory), day: TimeInterval = 24 * 60 * 60
+            /// A directory, or a file, of a name and age.
+            func leave(_ name: String, age: TimeInterval, isDirectory: Bool = true) throws {
+                let url = temporary.appendingPathComponent(name)
+                if isDirectory {
+                    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                    try Data("segment".utf8).write(to: url.appendingPathComponent("video-segment0.m4s"))
+                } else {
+                    try Data().write(to: url)
+                }
+                try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)], ofItemAtPath: url.path)
+            }
+            let stale = try WorkingDirectory.make(in: temporary).lastPathComponent
+            let recent = try WorkingDirectory.make(in: temporary).lastPathComponent
+            let file = try WorkingDirectory.make(in: temporary).lastPathComponent
+            try FileManager.default.removeItem(at: temporary.appendingPathComponent(file))
+            try leave(stale, age: day + 60)
+            try leave(recent, age: day - 60)
+            try leave(file, age: 2 * day, isDirectory: false)
+            try leave(UUID().uuidString, age: 2 * day)
+            try leave("ArkavoMediaKit-protect-other", age: 2 * day)
+            let kept = try Self.names(in: temporary).subtracting([stale])
+
+            let movie = try await SyntheticMovie.make(in: directory)
+            _ = try await Self.service(temporary: temporary).protectVideo(videoURL: movie, policyJSON: Self.policy())
+            #expect(try Self.names(in: temporary) == kept)
         }
     }
 
@@ -391,8 +519,9 @@ struct FMP4ProtectToFileTests {
 
     // MARK: - Memory
 
+    #if os(macOS)
     /// In a process of its own: the footprint is the whole process's, and other tests run beside this one.
-    @Test("memory does not grow with the video", arguments: [30, 100_000])
+    @Test("a long video takes little memory, whether of 50 segments or of one", arguments: [30, 100_000])
     func memory(keyFrameInterval: Int) async throws {
         try await withDirectory { directory in
             let path = directory.path
@@ -428,6 +557,8 @@ struct FMP4ProtectToFileTests {
             return Int(info.phys_footprint)
         }
     }
+
+    #endif
 
     // MARK: - Segments
 
