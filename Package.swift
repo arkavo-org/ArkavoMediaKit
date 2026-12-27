@@ -26,12 +26,17 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/arkavo-org/OpenTDFKit", from: "7.0.0"),
+        // The same URL and requirement as OpenTDFKit's, so that it resolves to the version OpenTDFKit already brings.
+        .package(url: "https://github.com/weichsel/ZIPFoundation", from: "0.9.20"),
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.3.0"),
     ],
     targets: [
         .target(
             name: "ArkavoMediaKit",
-            dependencies: ["OpenTDFKit"],
+            dependencies: [
+                "OpenTDFKit",
+                .product(name: "ZIPFoundation", package: "ZIPFoundation"),
+            ],
             swiftSettings: sharedSwiftSettings
         ),
         .executableTarget(
@@ -52,7 +57,11 @@ let package = Package(
         ),
         .testTarget(
             name: "ArkavoMediaKitTests",
-            dependencies: ["ArkavoMediaKit"],
+            dependencies: [
+                "ArkavoMediaKit",
+                "OpenTDFKit",
+                .product(name: "ZIPFoundation", package: "ZIPFoundation"),
+            ],
             resources: [.copy("Fixtures")],
             swiftSettings: sharedSwiftSettings
         ),
