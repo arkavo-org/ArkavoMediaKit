@@ -330,6 +330,49 @@ struct FMP4ProtectToFileTests {
         }
     }
 
+    @Test("a locked file, or a file in a locked folder, is refused before any work")
+    func lockedDestinations() async throws {
+        func lock(_ url: URL, _ isLocked: Bool = true) throws {
+            var url = url, values = URLResourceValues()
+            values.isUserImmutable = isLocked
+            try url.setResourceValues(values)
+        }
+        try await withDirectory { directory in
+            let folder = directory.appendingPathComponent("folder"), link = directory.appendingPathComponent("link")
+            let file = folder.appendingPathComponent("package.tdf"), new = folder.appendingPathComponent("new.tdf")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: folder)
+            try Self.before.write(to: file)
+            defer { for url in [folder, file] { try? lock(url, false) } }
+            func refusal(_ destination: URL) async throws -> CocoaError? {
+                await #expect(throws: CocoaError.self) {
+                    // Reading the movie, which is missing, would fail.
+                    try await Self.service().protectVideo(
+                        videoURL: directory.appendingPathComponent("missing.mov"), to: destination,
+                        policyJSON: Self.policy(), progress: { _ in Issue.record("worked") })
+                }
+            }
+            func check(_ error: CocoaError?, at url: URL) {
+                #expect(error?.code == .fileWriteNoPermission)
+                #expect(error?.url?.path == url.path)
+                #expect((error?.underlying as NSError?)?.code == Int(EPERM))
+            }
+            try lock(file)
+            check(try await refusal(file), at: file)
+            _ = try ArchiveDestination(new)
+            try lock(file, false)
+
+            try lock(folder)
+            for destination in [file, new] { check(try await refusal(destination), at: folder.resolvingSymlinksInPath()) }
+            check(try await refusal(link.appendingPathComponent("new.tdf")), at: folder.resolvingSymlinksInPath())
+            try lock(folder, false)
+
+            _ = try ArchiveDestination(file)
+            #expect(try Data(contentsOf: file) == Self.before)
+            #expect(try Self.names(in: folder) == ["package.tdf"])
+        }
+    }
+
     @Test("a destination that becomes impossible while the archive is written is an error, and nothing is left")
     func destinationLost() async throws {
         try await withDirectory { directory in
@@ -384,6 +427,61 @@ struct FMP4ProtectToFileTests {
             }
             #expect(try Data(contentsOf: url) == Data("some bytes".utf8))
             #expect(!FileManager.default.fileExists(atPath: partial.withLock { $0 }))
+        }
+    }
+
+    @Test("a file is not moved to its destination once the task is cancelled")
+    func cancelledBeforeTheMove() async throws {
+        try await withDirectory { directory in
+            for existing in [nil, Self.before] {
+                let url = directory.appendingPathComponent("package.tdf")
+                try existing?.write(to: url)
+                let task = Task {
+                    try ArchiveDestination(url).write { file in
+                        try file.write(contentsOf: Data("some bytes".utf8))
+                        // With every byte written: only the move is left.
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }
+                }
+                await #expect(throws: CancellationError.self) { try await task.value }
+                #expect(try Self.names(in: directory) == (existing == nil ? [] : ["package.tdf"]))
+                #expect((try? Data(contentsOf: url)) == existing)
+            }
+        }
+    }
+
+    @Test("a file has the permissions of the one it replaces, and a new one the usual")
+    func permissions() async throws {
+        try await withDirectory { directory in
+            func permissions(_ url: URL) throws -> Int? {
+                try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+            }
+            func write(_ url: URL) throws {
+                try ArchiveDestination(url).write { try $0.write(contentsOf: Data("some bytes".utf8)) }
+                #expect(try Data(contentsOf: url) == Data("some bytes".utf8))
+            }
+            let usual = directory.appendingPathComponent("usual"), new = directory.appendingPathComponent("new")
+            try Self.before.write(to: usual)
+            try write(new)
+            #expect(try permissions(new) == permissions(usual))
+
+            for expected in [0o600, 0o640, 0o444, 0o664] {
+                let url = directory.appendingPathComponent("\(expected)")
+                try Self.before.write(to: url)
+                try FileManager.default.setAttributes([.posixPermissions: expected], ofItemAtPath: url.path)
+                try write(url)
+                #expect(try permissions(url) == expected)
+            }
+
+            // A link is replaced, not followed: neither its permissions nor its file's are the new file's.
+            let link = directory.appendingPathComponent("link")
+            let target = directory.appendingPathComponent("target")
+            try Self.before.write(to: target)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+            try write(link)
+            #expect(try permissions(link) == permissions(usual))
+            #expect(try Data(contentsOf: target) == Self.before)
         }
     }
 

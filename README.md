@@ -245,7 +245,7 @@ try await service.protectVideo(videoURL: recording, to: destination, policyJSON:
 })
 ```
 
-- **Whole or not at all:** the archive is moved to `destination` when it is complete, in place of any file there. After an error or a cancelled task, that file is as it was.
+- **Whole or not at all:** the archive is moved to `destination` when it is complete, in place of any file there, whose permissions it gets. After an error or a cancelled task, that file is as it was.
 - **Memory:** flat however long the recording is, for ordinary keyframe spacing. A segment ends only at a keyframe, and each video sample of the longest segment takes about 0.6 KB more: over 100 MB for two hours at 30 fps with a single keyframe.
 - **Free space:** about one archive and its longest segment, besides the recording itself. When the destination is on another volume than the temporary directory, that much on the temporary directory's volume, and one archive on the destination's.
 - **Errors:** those of the method that returns `Data`, and `CocoaError` for a file that cannot be written, such as `.fileWriteOutOfSpace`. A destination that can be seen to be impossible is refused before any work.

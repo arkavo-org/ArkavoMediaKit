@@ -154,10 +154,10 @@ public actor FMP4RecordingProtectionService {
     /// the destination's.
     ///
     /// Nothing is at `destinationURL` before the whole archive is: it is written elsewhere on the destination's volume
-    /// and then moved there, in place of any file that was there. When this throws, or its task is cancelled, that file
-    /// is as it was and nothing else is left behind. A process that is killed can leave the package's directory, as with
-    /// the other method, and a partial archive, encrypted as the whole one is, where the system keeps temporary files on
-    /// the destination's volume. No later call deletes that one.
+    /// and then moved there, in place of any file that was there, whose POSIX permissions it gets. When this throws, or
+    /// its task is cancelled, that file is as it was and nothing else is left behind. A process that is killed can leave
+    /// the package's directory, as with the other method, and a partial archive, encrypted as the whole one is, where the
+    /// system keeps temporary files on the destination's volume. No later call deletes that one.
     ///
     /// Package one recording at a time: many calls at once, of either method, can stall.
     ///

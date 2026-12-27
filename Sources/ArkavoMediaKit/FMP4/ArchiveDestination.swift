@@ -17,21 +17,27 @@ struct ArchiveDestination {
             throw Self.error(EISDIR, at: url)
         }
         // EPERM is not an answer: a sandbox gives it for the directory of a file that a person chose, which can be
-        // written.
+        // written. A locked directory gives it too, and is told by its flag.
         if access(directory.path, W_OK | X_OK) != 0, errno != EPERM { throw Self.error(errno, at: directory) }
+        if Self.isLocked(directory) { throw Self.error(EPERM, at: directory) }
+        if Self.isLocked(self.url) { throw Self.error(EPERM, at: url) }
         try withReplacementDirectory { replacement in
             if Self.areOnDifferentVolumes(replacement, directory) { throw Self.error(EXDEV, at: url) }
         }
     }
 
     /// Calls `body` to write a file on the destination's volume, then moves it there in one step, in place of any file
-    /// there. When anything fails, or the task is cancelled, what was there still is, and the new file is gone.
+    /// there, whose permissions it gets. When anything fails, or the task is cancelled, what was there still is, and the
+    /// new file is gone.
     func write(_ body: (FileHandle) throws -> Void) throws {
         try withReplacementDirectory { directory in
             let partial = directory.appendingPathComponent(url.lastPathComponent)
             let file = try FileHandle.creatingFile(at: partial)
             defer { try? file.close() }
             try body(file)
+            if let permissions = Self.permissions(of: url), fchmod(file.fileDescriptor, permissions) != 0 {
+                throw Self.error(errno, at: url)
+            }
             // A write that the system could only fail later fails here, not after the move.
             try file.synchronize()
             try file.close()
@@ -58,6 +64,21 @@ struct ArchiveDestination {
         }
         guard let one = volume(of: one), let other = volume(of: other) else { return false }
         return !one.isEqual(other)
+    }
+
+    /// Whether a file or directory is locked against changes, even its owner's; false when the system does not say. Of a
+    /// symbolic link, this is the link's own flag.
+    private static func isLocked(_ url: URL) -> Bool {
+        let values = try? url.resourceValues(forKeys: [.isUserImmutableKey, .isSystemImmutableKey])
+        return values?.isUserImmutable == true || values?.isSystemImmutable == true
+    }
+
+    /// The POSIX permissions of the file at `url`; nil when there is none, or a symbolic link.
+    private static func permissions(of url: URL) -> mode_t? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let permissions = attributes[.posixPermissions] as? NSNumber else { return nil }
+        return permissions.uint16Value & 0o777
     }
 
     private static func error(_ code: Int32, at url: URL) -> CocoaError {
