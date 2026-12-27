@@ -175,16 +175,43 @@ struct FMP4ProtectToFileTests {
         }
     }
 
-    /// The hash of the archive the packager wrote when it still held the video in memory.
-    @Test("a package of fixed bytes never changes")
-    func vector() async throws {
+    /// Movies of fixed bytes, and the SHA-256 of the archives the packager made of them when it still held the video in
+    /// memory. None has sound that is mixed: the system's encoder writes that, and need not write the same everywhere.
+    enum Vector: CaseIterable, CustomTestStringConvertible {
+        case inOrder
+        /// Samples with composition offsets of none, one and two frames.
+        case reordered
+        /// Segments of 17, 17 and 34 MB, more than is held in memory. The first closes when the second has been read.
+        case largeSegments
+
+        var testDescription: String { "\(self)" }
+
+        var movie: FixedMovie {
+            switch self {
+            case .inOrder: FixedMovie(frames: 700, keyFrameInterval: 50, audioPackets: 1_100)
+            case .reordered: FixedMovie(frames: 700, keyFrameInterval: 45, reordersFrames: true, audioPackets: 1_110)
+            case .largeSegments: FixedMovie(frames: 600, keyFrameInterval: 150, frameSize: 130_000, audioPackets: 950)
+            }
+        }
+
+        var hash: String {
+            switch self {
+            case .inOrder: "386ba6a26552a8e6006e5eed781b6158f3199edb1ca7b43f0718340cb7ca3136"
+            case .reordered: "be79bd5588435d89cd95f1e279c363093fa9881d34ec8f0ab77c682e5b8a91b6"
+            case .largeSegments: "b71b272aa4fd4abcea9cde2a4b18a653a06faaa6872fd6f3155f6e26a0bb1059"
+            }
+        }
+    }
+
+    @Test("a package of fixed bytes never changes", arguments: Vector.allCases)
+    func vector(_ vector: Vector) async throws {
         try await withDirectory { directory in
             let movie = directory.appendingPathComponent("fixed.mov"), file = directory.appendingPathComponent("package.tdf")
-            try await FixedMovie(frames: 700, keyFrameInterval: 50, audioPackets: 1_100).write(to: movie)
+            try await vector.movie.write(to: movie)
             try await Self.service().protectVideo(videoURL: movie, to: file, policyJSON: Self.policy(),
                                                   kasKeyID: "82b4ef12d6182e3cfacd83c2a0203f69")
             let hash = SHA256.hash(data: try Data(contentsOf: file)).map { String(format: "%02x", $0) }.joined()
-            #expect(hash == "386ba6a26552a8e6006e5eed781b6158f3199edb1ca7b43f0718340cb7ca3136")
+            #expect(hash == vector.hash)
         }
     }
 

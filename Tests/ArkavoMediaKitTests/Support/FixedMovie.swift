@@ -14,6 +14,9 @@ struct FixedMovie {
     var frames: Int
     /// The samples from one sync sample to the next.
     var keyFrameInterval = 30
+    /// Whether the samples are out of order, as with B-frames: after each sync sample, a frame decodes before the one it
+    /// follows (0, 2, 1, 4, 3, …), and every frame is presented one frame's time after its place.
+    var reordersFrames = false
     /// A video sample's bytes, its 4-byte length included. Sizes vary by up to a quarter below it.
     var frameSize = 400
     /// The AAC packets, 1,024 frames each; none: no audio track.
@@ -60,7 +63,9 @@ struct FixedMovie {
         let isSync = frame % keyFrameInterval == 0
         let count = frameSize - 4 - frame * 7_919 % max(1, frameSize / 4)
         let slice = H264TestStream.slice(isIDR: isSync, count: count, filler: UInt8(truncatingIfNeeded: frame &* 31 &+ 7))
-        let buffer = try Self.buffer(UInt32(count).bigEndianData + slice, format, at: CMTime(value: CMTimeValue(frame), timescale: 30),
+        let presented = CMTime(value: CMTimeValue(presentationIndex(frame)), timescale: 30)
+        let buffer = try Self.buffer(UInt32(count).bigEndianData + slice, format, at: presented,
+                                     decodedAt: reordersFrames ? CMTime(value: CMTimeValue(frame), timescale: 30) : .invalid,
                                      duration: CMTime(value: 1, timescale: 30))
         if !isSync, let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: true) {
             CFDictionarySetValue(unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self),
@@ -70,6 +75,16 @@ struct FixedMovie {
         return buffer
     }
 
+    /// When the sample decoded `frame`th is presented, in frames.
+    private func presentationIndex(_ frame: Int) -> Int {
+        guard reordersFrames else { return frame }
+        let index = frame % keyFrameInterval
+        if index == 0 { return frame + 1 }
+        if index % 2 == 0 { return frame }
+        let isLast = index + 1 == keyFrameInterval || frame + 1 == frames
+        return isLast ? frame + 1 : frame + 2
+    }
+
     private static func packet(_ index: Int, _ format: CMFormatDescription) throws -> CMSampleBuffer {
         try buffer(Data(repeating: UInt8(truncatingIfNeeded: index &* 13 &+ 5), count: 150 + index % 90), format,
                    at: CMTime(value: CMTimeValue(index * 1_024), timescale: 48_000),
@@ -77,7 +92,7 @@ struct FixedMovie {
     }
 
     private static func buffer(_ bytes: Data, _ format: CMFormatDescription, at time: CMTime,
-                               duration: CMTime) throws -> CMSampleBuffer {
+                               decodedAt decodeTime: CMTime = .invalid, duration: CMTime) throws -> CMSampleBuffer {
         var block: CMBlockBuffer?, buffer: CMSampleBuffer?, size = bytes.count
         try check(CMBlockBufferCreateWithMemoryBlock(
             allocator: nil, memoryBlock: nil, blockLength: size, blockAllocator: nil, customBlockSource: nil,
@@ -87,7 +102,7 @@ struct FixedMovie {
             CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0,
                                           dataLength: size)
         })
-        var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: time, decodeTimeStamp: .invalid)
+        var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: time, decodeTimeStamp: decodeTime)
         try check(CMSampleBufferCreateReady(
             allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 1,
             sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &buffer))
