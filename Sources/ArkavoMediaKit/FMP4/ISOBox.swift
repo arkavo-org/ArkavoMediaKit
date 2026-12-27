@@ -21,22 +21,25 @@ extension ISOBox {
         return 16
     }
 
-    /// Serialize complete box with size and type header (uses ISO BMFF 64-bit largesize if >= 4 GiB)
-    public func serialize() -> Data {
-        let payload = serializePayload()
+    /// The header of a box of `payloadSize` bytes, `headerSize(forPayloadSize:)` bytes long.
+    static func header(type: FourCC, payloadSize: UInt64) -> Data {
         var data = Data()
-
-        let standardSize = UInt64(8) + UInt64(payload.count)
-        if let size32 = UInt32(exactly: standardSize) {
+        if let size32 = UInt32(exactly: UInt64(8) + payloadSize) {
             data.append(size32.bigEndianData)
             data.append(type.data)
         } else {
             // ISO/IEC 14496-12 §4.2: size == 1 signals a 64-bit largesize field following the box type
-            let largeSize = UInt64(16) + UInt64(payload.count)
             data.append(UInt32(1).bigEndianData)
             data.append(type.data)
-            data.append(largeSize.bigEndianData)
+            data.append((UInt64(16) + payloadSize).bigEndianData)
         }
+        return data
+    }
+
+    /// Serialize complete box with size and type header (uses ISO BMFF 64-bit largesize if >= 4 GiB)
+    public func serialize() -> Data {
+        let payload = serializePayload()
+        var data = Self.header(type: type, payloadSize: UInt64(payload.count))
 
         // Payload
         data.append(payload)

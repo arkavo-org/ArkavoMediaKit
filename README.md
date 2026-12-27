@@ -234,6 +234,25 @@ try await player.loadStream(
 player.play()
 ```
 
+## Protecting a recording to a file
+
+`protectVideo(videoURL:policyJSON:)` returns the whole archive as `Data`. Where memory is short, as on a phone, give a destination instead: the same bytes are written to a file, in tens of megabytes of memory.
+
+```swift
+try await service.protectVideo(videoURL: recording, to: destination, policyJSON: policy, progress: { fraction in
+    // Rises from 0 to 1. Not on the main actor, and the work waits for it: hand it over and return.
+    Task { @MainActor in model.fraction = fraction }
+})
+```
+
+- **Whole or not at all:** the archive is moved to `destination` when it is complete, in place of any file there, whose permissions it gets. After an error or a cancelled task, that file is as it was.
+- **Memory:** flat however long the recording is, for ordinary keyframe spacing. A segment ends only at a keyframe, and each video sample of the longest segment takes about 0.6 KB more: over 100 MB for two hours at 30 fps with a single keyframe.
+- **Free space:** about one archive and its longest segment, besides the recording itself. When the destination is on another volume than the temporary directory, that much on the temporary directory's volume, and one archive on the destination's.
+- **Errors:** those of the method that returns `Data`, and `CocoaError` for a file that cannot be written, such as `.fileWriteOutOfSpace`. A destination that can be seen to be impossible is refused before any work.
+- **One at a time:** many calls at once, of either method, can stall.
+- **A killed process** can leave its working directory in the temporary directory, which a later call deletes once no process has the killed one's ID, and a partial archive in the temporary area of the destination's volume. The files in both are as in the finished archive: the media encrypted, the playlists and init segments not. Sound that has to be mixed is in the working directory unencrypted too, until it is encrypted.
+- Everything else, `expectedVideoDigest`, `assertions` and `deviceSignature` included, is as in that method.
+
 ## FairPlay package profile v2 (0.4.0)
 
 `FMP4RecordingProtectionService.protectVideo` now writes the [key-envelope profile](docs/fairplay-key-envelope.md) unless the caller names another. **This is a behaviour change:** the default was profile v2, which now takes `profile: .legacyV2`.

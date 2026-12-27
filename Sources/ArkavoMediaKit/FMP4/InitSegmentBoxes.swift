@@ -104,9 +104,13 @@ public struct MovieHeaderBox: ISOFullBox {
     public let nextTrackID: UInt32
 
     public init(timescale: UInt32, duration: UInt64 = 0, nextTrackID: UInt32 = 2) {
+        self.init(timescale: timescale, duration: duration, nextTrackID: nextTrackID, created: Date())
+    }
+
+    init(timescale: UInt32, duration: UInt64, nextTrackID: UInt32, created: Date) {
         // Use version 1 for 64-bit times
         self.version = 1
-        let now = UInt64(Date().timeIntervalSince1970) + 2082844800 // Convert to 1904 epoch
+        let now = UInt64(created.timeIntervalSince1970) + 2082844800 // Convert to 1904 epoch
         self.creationTime = now
         self.modificationTime = now
         self.timescale = timescale
@@ -175,10 +179,14 @@ public struct TrackHeaderBox: ISOFullBox {
     public let volume: Int16  // 8.8 fixed point
 
     public init(trackID: UInt32, duration: UInt64 = 0, width: UInt32 = 0, height: UInt32 = 0, isAudio: Bool = false) {
+        self.init(trackID: trackID, duration: duration, width: width, height: height, isAudio: isAudio, created: Date())
+    }
+
+    init(trackID: UInt32, duration: UInt64, width: UInt32, height: UInt32, isAudio: Bool, created: Date) {
         self.version = 1
         // Flags: track_enabled (0x1) | track_in_movie (0x2) | track_in_preview (0x4)
         self.flags = 0x000007
-        let now = UInt64(Date().timeIntervalSince1970) + 2082844800
+        let now = UInt64(created.timeIntervalSince1970) + 2082844800
         self.creationTime = now
         self.modificationTime = now
         self.trackID = trackID
@@ -254,8 +262,12 @@ public struct MediaHeaderBox: ISOFullBox {
     public let language: UInt16
 
     public init(timescale: UInt32, duration: UInt64 = 0, language: String = "und") {
+        self.init(timescale: timescale, duration: duration, language: language, created: Date())
+    }
+
+    init(timescale: UInt32, duration: UInt64, language: String = "und", created: Date) {
         self.version = 1
-        let now = UInt64(Date().timeIntervalSince1970) + 2082844800
+        let now = UInt64(created.timeIntervalSince1970) + 2082844800
         self.creationTime = now
         self.modificationTime = now
         self.timescale = timescale
